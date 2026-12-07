@@ -1,0 +1,433 @@
+﻿"""The original AISH 800x480 Tkinter touchscreen, with live inference."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import datetime
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import signal
+import threading
+import tkinter as tk
+
+import cv2
+from PIL import Image, ImageTk
+from threadpoolctl import threadpool_limits
+
+from .citroscan import CitroscanAdapter
+from .measurement import MeasurementEngine
+from .models import Models
+from .samples import JsonSensorAdapter, SampleStore
+from .vision import Camera, LAB, get_center_roi
+
+WIDTH, HEIGHT = 800, 480
+ASSETS = Path(__file__).resolve().parent / "assets" / "images"
+GREEN = "#456B35"
+LOG = logging.getLogger(__name__)
+
+
+def load_config(path):
+    defaults = json.loads(Path(__file__).with_name("config.json").read_text(encoding="utf-8-sig"))
+    if path:
+        overrides = json.loads(path.read_text(encoding="utf-8-sig"))
+        for name, value in overrides.items():
+            if name not in defaults:
+                raise ValueError(f"Unknown configuration entry: {name}")
+            if isinstance(defaults[name], dict):
+                if not isinstance(value, dict) or set(value) - set(defaults[name]):
+                    raise ValueError(f"Invalid configuration entries for {name}")
+                defaults[name].update(value)
+            else:
+                defaults[name] = value
+    camera = defaults["camera"]
+    for key in ("width", "height", "roi_size"):
+        if type(camera[key]) is not int or camera[key] <= 0:
+            raise ValueError(f"camera.{key} must be a positive integer")
+    for key in ("acquisition_fps", "frame_max_age", "reconnect_seconds"):
+        if not math.isfinite(camera[key]) or camera[key] <= 0:
+            raise ValueError(f"camera.{key} must be positive and finite")
+    if type(camera["index"]) is not int or camera["index"] < 0:
+        raise ValueError("camera.index must be a non-negative camera index")
+    if camera["backend"] not in ("ANY", "V4L2", "DSHOW", "MSMF"):
+        raise ValueError("camera.backend must be ANY, V4L2, DSHOW or MSMF")
+    for key in ("auto_exposure", "exposure", "gain", "auto_white_balance", "white_balance"):
+        if camera[key] is not None and (type(camera[key]) not in (int, float) or not math.isfinite(camera[key])):
+            raise ValueError(f"camera.{key} must be a finite driver value")
+    if defaults["color"]["mode"] not in ("single", "ensemble"):
+        raise ValueError("color.mode must be single or ensemble")
+    for value in defaults["sensor"].values():
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("Sensor timing must be positive and finite")
+    return defaults
+
+
+def sample_time(sample, fmt):
+    if not sample:
+        return "—"
+    return datetime.fromisoformat(sample.captured_at).astimezone().strftime(fmt)
+
+
+def label_text(result):
+    return f"{result['label']} · {result['probability']:.1%}"
+
+
+class HMI:
+    def __init__(self, root, config, models, camera, engine, stop):
+        self.root = root
+        self.config = config
+        self.models = models
+        self.camera = camera
+        self.engine = engine
+        self.stop = stop
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aish-measurement")
+        self.pending = None
+        self.message = ""
+        self.sample = None
+        self.sample_image = None
+        self.freeze_preview = False
+        self.hide_fusion = False
+        self.last_preview = None
+        self.photo = None
+        self.background = None
+        root.title("HMI Minyak Atsiri")
+        root.geometry(f"{WIDTH}x{HEIGHT}")
+        root.resizable(False, False)
+        if config["fullscreen"]:
+            root.attributes("-fullscreen", True)
+        root.bind("<Escape>", lambda event: self.close())
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.canvas = tk.Canvas(root, width=WIDTH, height=HEIGHT, highlightthickness=0)
+        self.canvas.pack()
+        self.canvas.bind("<Button-1>", self.handle_click)
+        self.show("cover")
+        self.timer = root.after(50, self.tick)
+
+    def close(self):
+        self.root.after_cancel(self.timer)
+        self.stop.set()
+        self.camera.close()
+        if self.engine.citroscan is not None:
+            self.engine.citroscan.close()
+        self.executor.shutdown(wait=False, cancel_futures=True)
+        self.root.destroy()
+
+    def text(self, x, y, value, size=11, **options):
+        self.canvas.create_text(x, y, text=value, font=("Arial", size, "bold"), **options)
+
+    def show(self, page):
+        self.page = page
+        self.canvas.delete("all")
+        self.last_preview = None
+        name = "PENGEMBANG" if page == "profile" else page.upper()
+        path = ASSETS / f"{name}.png"
+        if path.exists():
+            with Image.open(path) as image:
+                self.background = ImageTk.PhotoImage(image.convert("RGB").resize((WIDTH, HEIGHT)))
+            self.canvas.create_image(0, 0, image=self.background, anchor="nw")
+        else:
+            self.canvas.create_rectangle(0, 0, WIDTH, HEIGHT, fill="#e3eadf", outline="")
+            self.canvas.create_rectangle(16, 24, 129, 60, fill=GREEN, outline="")
+            self.text(72, 42, "‹ BACK", 13, fill="white")
+            self.text(400, 230, "Foto profil pengembang belum tersedia", 16, fill=GREEN)
+        if page == "warna":
+            self.open_camera()
+        self.render()
+
+    def open_camera(self):
+        self.camera.start()
+
+    def tick(self):
+        if self.pending and self.pending[0].done():
+            task, done = self.pending
+            self.pending = None
+            try:
+                done(task.result())
+            except Exception as exc:
+                LOG.exception("Measurement action failed")
+                self.message = str(exc)
+            self.render()
+        if self.page == "warna":
+            self.update_camera()
+        self.timer = self.root.after(50, self.tick)
+
+    def submit(self, action, done, message):
+        if self.pending:
+            return
+        self.pending = (self.executor.submit(action), done)
+        self.message = message
+        self.render()
+
+    def render(self):
+        if self.page == "warna":
+            self.tampilkan_hasil_warna()
+            self.tampilkan_performa_ann()
+        elif self.page == "etanol":
+            self.tampilkan_etanol()
+        elif self.page == "multimodal":
+            self.tampilkan_preview_multimodal()
+            self.tampilkan_data_multimodal()
+        self.canvas.delete("status")
+        if self.message and self.page in ("warna", "etanol", "multimodal"):
+            self.text(400, 468, self.message, 9, width=766, fill="#203617", tags="status")
+
+    def preview(self, frame, box, caption, coords=None):
+        x, y, width, height = box
+        self.canvas.delete("preview")
+        if frame is None:
+            self.text(x + width // 2, y + height // 2, caption, 13, fill=GREEN, tags="preview")
+            return
+        rgb = cv2.cvtColor(cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
+        self.canvas.create_image(x, y, anchor="nw", image=self.photo, tags="preview")
+        if coords:
+            x1, y1, x2, y2 = coords
+            h, w = frame.shape[:2]
+            self.canvas.create_rectangle(x + x1 * width / w, y + y1 * height / h,
+                                         x + x2 * width / w, y + y2 * height / h,
+                                         outline="#ff3a37", width=2, tags="preview")
+        self.canvas.create_rectangle(x, y + height - 20, x + width, y + height, fill=GREEN, tags="preview")
+        self.text(x + width // 2, y + height - 10, caption, 9, fill="white", tags="preview")
+
+    def update_camera(self):
+        snapshot = self.camera.snapshot()
+        frame, coords = None, None
+        if self.freeze_preview and self.sample_image is not None:
+            frame = self.sample_image
+            coords = self.sample.roi
+            caption = f"Foto pengukuran · {self.sample.sample_id}"
+        elif snapshot is not None:
+            frame = snapshot.frame
+            _, coords = get_center_roi(frame, self.config["camera"]["roi_size"])
+            caption = "Kamera langsung"
+        else:
+            caption = "Mencari kamera…"
+        key = (snapshot.monotonic if snapshot and frame is snapshot.frame else None, caption)
+        if key != self.last_preview:
+            self.preview(frame, (33, 147, 331, 242), caption, coords)
+            self.last_preview = key
+
+    def capture_warna(self):
+        if self.pending:
+            return
+        snapshot = self.camera.snapshot()
+        if snapshot is None:
+            self.message = "Frame kamera belum tersedia"
+            self.render()
+            return
+        self.sample = self.sample_image = None
+        self.freeze_preview = self.hide_fusion = False
+
+        def captured(sample):
+            self.sample = sample
+            self.sample_image = snapshot.frame
+            self.freeze_preview = True
+            self.hide_fusion = False
+            self.message = sample.color_error or f"{sample.sample_id} tersimpan"
+
+        self.submit(lambda: self.engine.capture(snapshot), captured, "Mengukur warna…")
+
+    def refresh_warna(self):
+        self.freeze_preview = False
+        self.message = ""
+        self.render()
+
+    def delete_warna(self):
+        if not self.pending:
+            self.sample = self.sample_image = None
+            self.refresh_warna()
+
+    def save_warna(self):
+        sample = self.sample
+        if sample:
+            self.submit(lambda: self.engine.store.save(sample), lambda _: self.saved(), "Menyimpan sampel…")
+
+    def saved(self):
+        self.message = f"{self.sample.sample_id} tersimpan"
+
+    def draw_lab(self, y, tag):
+        features = self.sample.features if self.sample else None
+        for x, name in zip((430, 570, 711), LAB):
+            self.text(x, y, f"{features[name]:.2f}" if features else "—", 12, tags=tag)
+
+    def tampilkan_hasil_warna(self):
+        tag = "hasil_warna"
+        self.canvas.delete(tag)
+        self.draw_lab(207, tag)
+        if not self.sample:
+            result = "—"
+        elif self.sample.color:
+            result = label_text(self.sample.color["selected"])
+        else:
+            result = "Pengukuran belum valid"
+        self.text(581, 424, result, 10, width=244, fill=GREEN, tags=tag)
+
+    def tampilkan_performa_ann(self):
+        tag = "hasil_ann"
+        self.canvas.delete(tag)
+        artifact = self.models.artifacts.get("color")
+        color = self.config["color"]
+        key = "rgb" if color["mode"] == "single" else None
+        if color["mode"] == "ensemble" and color["weights"] == {"rgb": .75, "lab": .25}:
+            key = "ensemble_75_25"
+        metrics = artifact.metrics.get(key, {}) if artifact else {}
+        for x, y, metric in ((474, 313, "accuracy"), (667, 313, "precision"),
+                             (474, 370, "recall"), (667, 370, "f1")):
+            self.text(x, y, f"{metrics[metric]:.2%}" if metric in metrics else "—", tags=tag)
+        if not artifact:
+            note = "Model warna tidak tersedia"
+        elif not metrics:
+            note = "Bobot ini belum divalidasi"
+        else:
+            note = "Validasi per kelompok konsentrasi"
+        self.text(570, 269, note, 7, fill="white", tags=tag)
+
+    def tampilkan_etanol(self):
+        tag = "hasil_etanol"
+        self.canvas.delete(tag)
+        sample = self.sample
+        self.text(270, 223, sample.sample_id if sample else "—", 13, tags=tag)
+        self.text(590, 223, sample_time(sample, "%d/%m/%Y"), 13, tags=tag)
+        if sample and sample.ethanol:
+            result = f"{sample.ethanol['value']:.2f} %"
+        elif sample and sample.ethanol_error:
+            result = "Estimasi tidak tersedia"
+        else:
+            result = "—" if sample else "Ambil sampel di Pengukuran Warna"
+        self.text(400, 335, result, 17, width=435, fill=GREEN, tags=tag)
+
+    def mulai_prediksi_etanol(self):
+        sample = self.sample
+        if not sample:
+            self.message = "Ambil foto sampel terlebih dahulu"
+            self.render()
+            return
+
+        def measured(updated):
+            if self.sample and updated.sample_id == self.sample.sample_id:
+                self.sample = updated
+                self.hide_fusion = False
+                self.message = updated.ethanol_error or f"{updated.sample_id} · estimasi tersimpan"
+
+        self.submit(lambda: self.engine.measure_ethanol(sample), measured, "Menunggu respons sensor…")
+
+    def reset_etanol(self):
+        if self.sample and not self.pending:
+            sample = replace(self.sample, reading=None, ethanol=None, fusion=None,
+                             ethanol_error="", fusion_error="")
+
+            def reset(_):
+                self.sample = sample
+                self.message = ""
+
+            self.submit(lambda: self.engine.store.save(sample, multimodal=False), reset, "Mereset pengukuran…")
+
+    def update_hasil_multimodal(self):
+        sample = self.sample
+        if not sample or self.hide_fusion:
+            return "Menunggu data lengkap"
+        if sample.fusion:
+            return label_text(sample.fusion)
+        if not sample.color:
+            return "Menunggu hasil warna valid"
+        if not sample.ethanol:
+            return "Menunggu hasil etanol valid"
+        return sample.fusion_error or "Menunggu model multimodal"
+
+    def tampilkan_preview_multimodal(self):
+        caption = f"Foto pengukuran · {self.sample.sample_id}" if self.sample else "Belum ada sampel"
+        self.preview(self.sample_image, (33, 150, 331, 243), caption)
+
+    def tampilkan_data_multimodal(self):
+        tag = "multimodal_data"
+        self.canvas.delete(tag)
+        sample = self.sample
+        self.text(471, 170, sample.sample_id if sample else "—", anchor="w", fill="white", tags=tag)
+        self.text(471, 190, sample_time(sample, "%d/%m/%Y %H:%M:%S"),
+                  10, anchor="w", fill="white", tags=tag)
+        if sample and sample.color:
+            self.text(760, 172, label_text(sample.color["selected"]), 8, anchor="e",
+                      fill="white", tags=tag)
+        validity = {"valid": "Valid", "incomplete": "Belum lengkap",
+                    "invalid_image": "Gambar tidak valid", "invalid_sensor_or_model": "Etanol tidak valid"}
+        self.text(760, 190, validity[sample.validity] if sample else "Belum lengkap", 9,
+                  anchor="e", fill="white", tags=tag)
+        self.draw_lab(309, tag)
+        ethanol = sample.ethanol if sample else None
+        self.text(570, 373, f"{ethanol['value']:.2f} %" if ethanol else "—", 12, tags=tag)
+        self.text(659, 426, self.update_hasil_multimodal(), 9, width=198, justify="center",
+                  fill=GREEN, tags=tag)
+
+    def refresh_multimodal(self):
+        self.hide_fusion = False
+        self.message = ""
+        self.render()
+
+    def delete_multimodal(self):
+        if not self.pending:
+            self.hide_fusion = True
+            self.message = "Tampilan direset"
+            self.render()
+
+    def save_multimodal(self):
+        sample = self.sample
+        if sample and not self.hide_fusion:
+            self.submit(lambda: self.engine.save_multimodal(sample), lambda _: self.saved(),
+                        "Menyimpan hasil multimodal…")
+
+    def handle_click(self, event):
+        x, y = event.x, event.y
+        if self.page == "cover":
+            if 300 <= x <= 500 and 265 <= y <= 325:
+                self.show("menu")
+            return
+        if 10 <= x <= 140 and 15 <= y <= 70:
+            self.show("cover" if self.page == "menu" else "menu")
+            return
+        if self.page == "menu" and 160 <= x <= 660:
+            for top, bottom, screen in ((110, 190, "warna"), (195, 280, "etanol"),
+                                        (285, 370, "multimodal"), (375, 455, "profile")):
+                if top <= y <= bottom:
+                    self.show(screen)
+                    return
+        buttons = {
+            "warna": [(39, 150, self.capture_warna), (151, 257, self.refresh_warna),
+                      (258, 363, self.delete_warna), (710, 775, self.save_warna)],
+            "etanol": [(125, 390, self.mulai_prediksi_etanol), (410, 675, self.reset_etanol)],
+            "multimodal": [(32, 131, self.save_multimodal), (150, 245, self.delete_multimodal),
+                           (260, 363, self.refresh_multimodal)],
+        }
+        if 393 <= y <= 455:
+            for left, right, callback in buttons.get(self.page, ()):
+                if left <= x <= right:
+                    callback()
+                    break
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    base = Path(__file__).resolve().parent
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--state", type=Path, default=Path(os.environ.get("AISH_STATE_DIR", base / "state")))
+    parser.add_argument("--models", type=Path, default=base / "models")
+    parser.add_argument("--sensor-dir", type=Path)
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    config = load_config(args.config)
+    cv2.setNumThreads(1)
+    with threadpool_limits(limits=1):
+        models = Models(args.models, config["color"])
+        store = SampleStore(args.state)
+        adapter = JsonSensorAdapter(args.sensor_dir or args.state / "sensor", config["sensor"])
+        stop = threading.Event()
+        root = tk.Tk()
+        citroscan = None
+        if config["citroscan"]["python"]:
+            mailbox = (args.sensor_dir or args.state / "sensor") / "citroscan"
+            citroscan = CitroscanAdapter(mailbox, config["sensor"], config["citroscan"])
+        engine = MeasurementEngine(config, models, store, adapter, stop, citroscan=citroscan)
+        interface = HMI(root, config, models, Camera(config["camera"]), engine, stop)
+        signal.signal(signal.SIGTERM, lambda *_: root.after(0, interface.close))
+        root.mainloop()
+

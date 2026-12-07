@@ -1,0 +1,10 @@
+﻿{
+  "fullscreen": true,
+  "camera": {"backend": "V4L2"},
+  "sensor": {"timeout_seconds": 15, "max_age_seconds": 10},
+  "citroscan": {
+    "python": "~/Documents/citroscan/.venv/bin/python",
+    "sensor_module_dir": "~/Documents/citroscan",
+    "model_dir": "~/Documents/PLSR_Etanol"
+  }
+}

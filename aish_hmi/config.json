@@ -1,0 +1,27 @@
+﻿{
+  "camera": {
+    "index": 0,
+    "backend": "ANY",
+    "width": 1280,
+    "height": 720,
+    "roi_size": 250,
+    "auto_exposure": null,
+    "exposure": null,
+    "gain": null,
+    "auto_white_balance": null,
+    "white_balance": null,
+    "acquisition_fps": 15,
+    "reconnect_seconds": 1.0,
+    "frame_max_age": 1.0
+  },
+  "quality": {
+    "max_dark_fraction": 0.98,
+    "max_clipped_fraction": 0.5,
+    "min_laplacian_variance": null
+  },
+  "include_optional_features": true,
+  "color": {"mode": "single", "weights": {"rgb": 0.75, "lab": 0.25}},
+  "sensor": {"timeout_seconds": 8, "max_age_seconds": 8},
+  "citroscan": {"python": null, "model_dir": null, "sensor_module_dir": null},
+  "fullscreen": false
+}

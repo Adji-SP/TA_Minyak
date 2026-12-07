@@ -16,5 +16,9 @@ Notebooks are committed with outputs cleared. Original executed notebooks, binar
 ## Setup
 Use a Python virtual environment with Jupyter, numpy, pandas, scipy, scikit-learn, scikit-image, matplotlib, openpyxl, Pillow, joblib and OpenCV. Restore the original input files at the paths expected by each notebook before running.
 
+## AISH touchscreen
+
+The [AISH HMI guide](aish_hmi/README.md) covers the Tkinter application, Raspberry Pi deployment, color and ethanol model artifacts, and paired-data fusion experiments.
+
 ## Research limitations
 Labels are provisional and differ between acquisition datasets. The 35% holdout remains a boundary coverage problem. Grouped validation measures agreement with these labels, not independent physical color accuracy. The new workbook and duplicate image archive do not correspond. Multimodal pairing requires verified physical sample IDs.

@@ -1,0 +1,57 @@
+{
+  "kind": "color",
+  "format": 1,
+  "version": "color-v1-e2f606dbc5a1",
+  "libraries": {
+    "scikit-learn": "1.7.1",
+    "numpy": "2.1.2",
+    "scipy": "1.14.1"
+  },
+  "sha256": "d2d25c278b6dddc33f29a1f77205837e8f079a40906488211db3457509a9cf7c",
+  "trained_at": "2026-12-06T13:00:03.712239+00:00",
+  "vision_schema": "aish-vision-v1",
+  "features": {
+    "rgb": [
+      "R",
+      "G",
+      "B"
+    ],
+    "lab": [
+      "L_mean_rgb",
+      "a_mean_rgb",
+      "b_mean_rgb"
+    ]
+  },
+  "validation": "leave-one-concentration-out; macro precision/recall/F1",
+  "label_source": "DATA 1126 provisional spreadsheet labels",
+  "rows": 1100,
+  "deployment_feature": "rounded center ROI camera sRGB; training on workbook RGB",
+  "archive_image_vs_workbook_rgb_disagreements": 0,
+  "metrics": {
+    "rgb": {
+      "accuracy": 0.9145454545454546,
+      "balanced_accuracy": 0.8822055137844611,
+      "precision": 0.9408805031446541,
+      "recall": 0.8822055137844611,
+      "f1": 0.9018215240641712
+    },
+    "lab": {
+      "accuracy": 0.9136363636363637,
+      "balanced_accuracy": 0.8809523809523809,
+      "precision": 0.9403266331658291,
+      "recall": 0.8809523809523809,
+      "f1": 0.9007023055119248
+    },
+    "ensemble_75_25": {
+      "accuracy": 0.9145454545454546,
+      "balanced_accuracy": 0.8822055137844611,
+      "precision": 0.9408805031446541,
+      "recall": 0.8822055137844611,
+      "f1": 0.9018215240641712
+    }
+  },
+  "training_inputs": {
+    "DATASET.xlsx": "cf176731c2480e32a2726fea272c818a490484d00e1c1bffa72d92b09916d897",
+    "SETDATA.zip": "3f6a0b1b6b676e9dfb2bd702baed675dab1da13dd07bfb579f017c57ce22e649"
+  }
+}

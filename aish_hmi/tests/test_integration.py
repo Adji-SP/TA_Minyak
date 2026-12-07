@@ -1,0 +1,259 @@
+﻿import csv
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+import time
+from types import SimpleNamespace
+import tkinter as tk
+import unittest
+
+import cv2
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from threadpoolctl import threadpool_limits
+
+from aish_hmi.hmi import HMI, load_config
+from aish_hmi.measurement import MeasurementEngine
+from aish_hmi.models import CHANNELS, MeasurementError, Models, SENSOR_SCHEMA
+from aish_hmi.samples import JsonSensorAdapter, SampleStore, atomic_write, json_bytes
+from aish_hmi.vision import Camera, CameraFrame, FEATURE_VERSION, RGB, color_features, utcnow
+
+BASELINE = Path(__file__).resolve().parents[1] / "models"
+# A recorded AS7265x spectrum from Gabungan, S1-A, Pengukuran Ke- 1.
+SPECTRUM = (
+    970.171020507812, 249.95361328125, 152.519302368164, 123.973503112792,
+    75.5546722412109, 81.2936477661132, 63.1081008911132, 103.386459350585,
+    277.479187011718, 197.528610229492, 114.13874053955, 22.8462162017822,
+    71.4129486083985, 32.3088111877441, 45.9332313537597, 385.511169433593,
+    108.660820007324, 6927.39599609375,
+)
+
+
+def frame():
+    return np.full((480, 640, 3), (151, 197, 201), np.uint8)
+
+
+def snapshot():
+    return CameraFrame(frame(), utcnow(), time.monotonic(), {"exposure": {"readback_matches": False}})
+
+
+def response(request, **overrides):
+    return {**request, "timestamp": utcnow().isoformat(), "source_version": "test-source-v1",
+            "features": dict(zip(CHANNELS, SPECTRUM)), "valid": True, "quality": 0.85, **overrides}
+
+
+def wait_for(predicate, pump=lambda: None, timeout=4):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pump()
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("Condition did not become true")
+
+
+class IntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        self.config = load_config(None)
+        self.config["sensor"].update(timeout_seconds=1, max_age_seconds=1)
+        self.models = Models(BASELINE, self.config["color"])
+        self.store = SampleStore(self.path)
+        self.transport = JsonSensorAdapter(self.path / "sensor", self.config["sensor"])
+        self.stop = threading.Event()
+        self.engine = MeasurementEngine(self.config, self.models, self.store, self.transport, self.stop)
+        self.limits = threadpool_limits(limits=1)
+        self.addCleanup(self.limits.restore_original_limits)
+
+    def send_response(self, **overrides):
+        requests = self.transport.directory / "requests"
+        wait_for(lambda: list(requests.glob("*.json")))
+        path = max(requests.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+        request = json.loads(path.read_text(encoding="utf-8"))
+        atomic_write(self.transport.directory / "responses" / path.name, json_bytes(response(request, **overrides)))
+        return request
+
+    def install_test_fusion(self):
+        from aish_hmi.train import deploy
+        classifier = LogisticRegression().fit(np.array([[0] * 22, [1] * 22]), ["Fixture A", "Fixture B"])
+        deploy(self.path, "fusion", {"classifier": classifier}, approach="early",
+               target="fixture", vision_schema=FEATURE_VERSION, camera_features=RGB, roi_size=250,
+               sensor_schema=SENSOR_SCHEMA, blank=self.models.artifacts["ethanol"].manifest["blank"],
+               metrics={})
+        fusion = Models(self.path, self.config["color"]).artifacts["fusion"]
+        self.models.artifacts["fusion"] = fusion
+
+    def test_tk_touch_navigation_and_measurement(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        root.withdraw()
+        self.install_test_fusion()
+        camera = SimpleNamespace(start=lambda: None, snapshot=snapshot, close=lambda: None)
+        ui = HMI(root, self.config, self.models, camera, self.engine, self.stop)
+        self.addCleanup(ui.close)
+
+        def touch(x, y):
+            ui.handle_click(SimpleNamespace(x=x, y=y))
+
+        touch(400, 296)
+        touch(400, 151)
+        ui.update_camera()
+        self.assertTrue(ui.canvas.find_withtag("preview"))
+        touch(95, 423)  # Capture icon in the supplied WARNA artwork
+        wait_for(lambda: ui.sample is not None, root.update)
+        sample_id = ui.sample.sample_id
+        self.assertEqual(ui.sample.roi, (195, 115, 445, 365))
+        self.assertGreater(ui.sample.color["selected"]["probability"], 0)
+        stored_frame = cv2.imread(str(self.path / ui.sample.image))
+        self.assertTrue(np.array_equal(stored_frame, frame()))
+        touch(52, 42)
+        touch(420, 230)
+        touch(236, 422)
+        self.assertEqual(self.send_response()["sample_id"], sample_id)
+        wait_for(lambda: ui.pending is None, root.update)
+        self.assertIsNotNone(ui.sample.ethanol, ui.sample.ethanol_error)
+        self.assertEqual(ui.sample.validity, "valid")
+        touch(52, 42)
+        touch(455, 310)
+        self.assertEqual(ui.page, "multimodal")
+        self.assertIn("Fixture", ui.update_hasil_multimodal())
+        touch(80, 424)
+        wait_for(lambda: ui.pending is None, root.update)
+        with (self.path / "data" / "hasil_multimodal.csv").open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([r["ID_Sampel"] for r in rows], [sample_id])
+        self.assertTrue((self.path / rows[0]["File_Gambar"]).exists())
+        touch(52, 42)
+        touch(400, 410)
+        self.assertEqual(ui.page, "profile")
+        touch(52, 42)
+        touch(400, 151)
+        self.assertEqual(ui.sample.sample_id, sample_id)
+        touch(95, 423)
+        wait_for(lambda: ui.sample and ui.sample.sample_id != sample_id, root.update)
+        self.assertIsNone(ui.sample.ethanol)
+        self.assertIsNone(ui.sample.fusion)
+        self.assertGreater(int(ui.sample.sample_id[1:]), int(sample_id[1:]))
+
+    def test_sensor_rejects_mismatch_invalid_stale_and_missing(self):
+        started = utcnow() - timedelta(milliseconds=100)
+        request = {"sample_id": "S001", "request_id": "new", "schema": SENSOR_SCHEMA,
+                   "units": "intensity", "calibration_version": "ethanol-test"}
+        bad = (
+            {"sample_id": "S000"}, {"request_id": "old"}, {"units": "unknown"},
+            {"timestamp": (started - timedelta(seconds=10)).isoformat()}, {"valid": False},
+            {"timestamp": "2026-01-01T10:00:00"}, {"features": {}},
+            {"quality": float("nan")}, {"source_version": ""},
+        )
+        for fields in bad:
+            with self.subTest(fields=fields), self.assertRaises(MeasurementError):
+                self.transport.validate(response(request, **fields), request, started)
+        sample = self.engine.capture(snapshot())
+        self.config["sensor"]["timeout_seconds"] = 0.05
+        invalid = self.engine.measure_ethanol(sample)
+        self.assertEqual(invalid.validity, "invalid_sensor_or_model")
+        self.assertIsNone(invalid.ethanol)
+        self.assertIsNone(invalid.fusion)
+
+    def test_missing_models_and_invalid_image_keep_capture(self):
+        self.models.artifacts.clear()
+        good = self.engine.capture(snapshot())
+        self.assertIsNone(good.color)
+        self.assertEqual(good.validity, "incomplete")
+        bad_snapshot = CameraFrame(np.zeros((20, 20, 3), np.uint8), utcnow(), time.monotonic(), {})
+        bad = self.engine.capture(bad_snapshot)
+        self.assertEqual(bad.validity, "invalid_image")
+        for sample in (good, bad):
+            self.assertTrue((self.path / sample.image).is_file())
+
+    def test_grouped_metrics_are_distinct_from_selected_ensemble(self):
+        roi = frame()
+        roi[:, :320] = 30
+        features = color_features(roi)
+        self.assertNotAlmostEqual(features["L_star"], features["L_mean_rgb"], places=1)
+        baseline = self.models.color(features)
+        self.assertIsNone(baseline["ensemble"])
+        self.config["color"]["mode"] = "ensemble"
+        ensemble = self.models.color(features)
+        self.assertEqual(ensemble["ensemble"], ensemble["selected"])
+        for label, score in ensemble["selected"]["probabilities"].items():
+            expected = sum(w * ensemble["members"][key]["probabilities"][label]
+                           for key, w in self.config["color"]["weights"].items())
+            self.assertAlmostEqual(expected, score)
+
+    def test_persistent_counter_concurrent_writes_and_legacy_csv(self):
+        path = self.path / "legacy"
+        (path / "data").mkdir(parents=True)
+        legacy = path / "data" / "hasil_warna.csv"
+        legacy.write_text("ID_Sampel,Tanggal\nS042,old\n", encoding="utf-8")
+        store = SampleStore(path)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            allocated = list(pool.map(store.start, [snapshot()] * 8))
+        self.assertEqual({entry.sample_id for entry in allocated}, {f"S{n:03d}" for n in range(43, 51)})
+        store = SampleStore(path)
+        latest = store.start(snapshot())
+        self.assertEqual(latest.sample_id, "S051")
+        store.preserve_frame(latest, frame())
+        store.save(latest)
+        store.save(latest)
+        self.assertIn("S042", legacy.read_text(encoding="utf-8"))
+        self.assertEqual((path / "data" / "hasil_warna_v2.csv").read_text(encoding="utf-8").count("S051,"), 1)
+
+    def test_camera_reconnect_releases_before_reopening_and_reports_controls(self):
+        config = {**self.config["camera"], "reconnect_seconds": 0.02,
+                  "acquisition_fps": 100, "exposure": -3}
+        handles = []
+
+        class FakeHandle:
+            def __init__(self, n):
+                self.number = n
+                self.released = False
+
+            def isOpened(self):
+                return True
+
+            def set(self, prop, value):
+                return prop != cv2.CAP_PROP_EXPOSURE
+
+            def get(self, prop):
+                return 0.0
+
+            def getBackendName(self):
+                return "fixture"
+
+            def read(self):
+                return self.number > 1, frame()
+
+            def release(self):
+                self.released = True
+
+        def fake_capture(*args):
+            if handles and not handles[-1].released:
+                raise AssertionError("Two live camera handles")
+            handle = FakeHandle(len(handles) + 1)
+            handles.append(handle)
+            return handle
+
+        camera = Camera(config, fake_capture)
+        camera.start()
+        try:
+            camera.start()
+            wait_for(lambda: camera.snapshot() is not None)
+            self.assertEqual(len(handles), 2)
+            self.assertFalse(camera.snapshot().settings["exposure"]["readback_matches"])
+        finally:
+            camera.close()
+            camera.thread.join(1)
+        self.assertTrue(handles[-1].released)
+
+
+if __name__ == "__main__":
+    unittest.main()
+

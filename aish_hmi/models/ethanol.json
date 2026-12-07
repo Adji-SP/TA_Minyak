@@ -1,0 +1,70 @@
+{
+  "kind": "ethanol",
+  "format": 1,
+  "version": "ethanol-v1-7041f91ad55a",
+  "libraries": {
+    "scikit-learn": "1.7.1",
+    "numpy": "2.1.2",
+    "scipy": "1.14.1"
+  },
+  "sha256": "0863b0c82bbbfa8ef2f3816008ecedd14fd13e56aa705b5cba53c67c875a72df",
+  "trained_at": "2026-12-06T13:00:01.907310+00:00",
+  "sensor_schema": "AS7265x_workbook_intensity_v1",
+  "sensor_units": "AS7265x_workbook_intensity",
+  "features": [
+    "I410",
+    "I435",
+    "I460",
+    "I485",
+    "I510",
+    "I535",
+    "I560",
+    "I585",
+    "I610",
+    "I645",
+    "I680",
+    "I705",
+    "I730",
+    "I760",
+    "I810",
+    "I860",
+    "I900",
+    "I940"
+  ],
+  "blank": [
+    1469.51643066406,
+    557.7705322265621,
+    166.43669433593718,
+    246.8843841552726,
+    127.4090393066402,
+    67.76868438720696,
+    81.6693038940429,
+    129.76783142089818,
+    227.76416015625,
+    247.998083496093,
+    50.5038681030273,
+    32.492395782470666,
+    140.25825195312478,
+    55.5048828125,
+    40.7332420349121,
+    199.2179107666012,
+    207.48752746581982,
+    22938.967578125
+  ],
+  "valid_range": [
+    0.0,
+    45.0
+  ],
+  "output_unit": "%",
+  "validation": "leave-one-workbook-series-out; nominal ethanol concentration",
+  "rows": 300,
+  "containers": 30,
+  "metrics": {
+    "mae_pp": 7.295213641688917,
+    "rmse_pp": 8.946759193288488,
+    "r2": 0.611905454241493
+  },
+  "training_inputs": {
+    "Hasil Pengambilan Dataa.xlsx": "2ad64ee1c686b36ba07d54095015fec60750274868d4e63527b9ee23f846e5e9"
+  }
+}
