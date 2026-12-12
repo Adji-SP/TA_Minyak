@@ -28,6 +28,10 @@ class MeasurementError(ValueError):
     """Measurement could not be accepted."""
 
 
+class SampleMismatch(MeasurementError):
+    """The sensor returned the wrong sample or measurement cycle."""
+
+
 def vector(data, fields):
     try:
         vals = [data[field] for field in fields]
@@ -73,15 +77,18 @@ def load_artifact(folder, name):
     return Artifact(manifest, joblib.load(model_path))
 
 
-def probabilities(estimator, x):
+def probabilities(estimator, x, class_names=None):
     values = estimator.predict_proba(np.atleast_2d(x))[0]
     if not np.isfinite(values).all() or np.any(values < 0) or not np.isclose(values.sum(), 1):
         raise MeasurementError("Probabilitas model tidak valid")
-    return dict(zip(map(str, estimator.classes_), map(float, values)))
+    classes = [str(label) for label in estimator.classes_]
+    if class_names:
+        classes = [class_names[label] for label in classes]
+    return dict(zip(classes, map(float, values)))
 
 
-def prediction(probs):
-    label = max(probs, key=probs.get)
+def prediction(probs, *, tie_break=None):
+    label = max(probs, key=lambda name: (probs[name], name == tie_break))
     return {"label": label, "probability": probs[label], "probabilities": probs}
 
 
@@ -163,9 +170,10 @@ def fusion_matrix(approach, camera, spectral, quality, stage=None):
 
 
 class Models:
-    def __init__(self, folder, color_config):
+    def __init__(self, folder, color_config, *, include_research_fusion=True):
         self.artifacts = {}
-        for name in ("color", "ethanol", "fusion"):
+        names = ("color", "ethanol", "fusion") if include_research_fusion else ("color", "ethanol")
+        for name in names:
             try:
                 self.artifacts[name] = load_artifact(folder, name)
                 LOG.info("Loaded %s model %s", name, self.artifacts[name].version)
@@ -178,20 +186,40 @@ class Models:
             raise MeasurementError(f"Model {description} tidak tersedia")
         return self.artifacts[name]
 
-    def color(self, features):
-        artifact = self.require("color", "warna")
-        members = {
-            name: prediction(probabilities(estimator, vector(features, artifact.manifest["features"][name])))
-            for name, estimator in artifact.payload.items()
-        }
-        result = {"model_version": artifact.version, "members": members, "ensemble": None}
+    def color_selection(self, artifact):
         mode = self.color_config["mode"]
         if mode == "single":
-            member = self.color_config.get("member", "rgb")
+            return self.color_config.get("member", "rgb"), None
+        presets = artifact.manifest.get("ensemble_presets")
+        if presets and mode != "ensemble":
+            preset = presets.get(self.color_config.get("ensemble_solver", "lbfgs"), {}).get(mode, {})
+            return preset.get("metric_key"), preset.get("weights")
+        if mode == "weighted":
+            return "ensemble_learned", artifact.manifest.get("ensemble_weights")
+        if mode != "ensemble":
+            return None, None
+        weights = self.color_config.get("weights")
+        metric = "ensemble_75_25" if weights == {"rgb": .75, "lab": .25} else None
+        return metric, weights
+
+    def color(self, features):
+        artifact = self.require("color", "warna")
+        names = artifact.manifest.get("class_names")
+        tie_break = names.get("1") if names else None
+        members = {
+            name: prediction(probabilities(estimator, vector(features, artifact.manifest["features"][name]), names),
+                             tie_break=tie_break)
+            for name, estimator in artifact.payload.items()
+        }
+        domain = artifact.manifest.get("training_domain", {})
+        outside = [name for name, (low, high) in domain.items() if not low <= features[name] <= high]
+        result = {"model_version": artifact.version, "members": members, "ensemble": None, "outside_training_range": outside}
+        mode = self.color_config["mode"]
+        member, weights = self.color_selection(artifact)
+        if mode == "single":
             if member not in members:
                 raise MeasurementError(f"Model warna tidak tersedia: {member}")
             return {**result, "selected": members[member], "mode": mode, "member": member}
-        weights = artifact.manifest.get("ensemble_weights") if mode == "weighted" else self.color_config["weights"]
         if not weights or set(weights) - set(members):
             raise MeasurementError("Bobot ensemble tidak cocok dengan model warna")
         weight_values = vector(weights, tuple(weights))
@@ -204,7 +232,7 @@ class Models:
             label: float(sum((w / weight_values.sum()) * members[name]["probabilities"][label]
                              for name, w in weights.items()))
             for label in sorted(classes)
-        })
+        }, tie_break=tie_break)
         return {**result, "selected": ensemble, "ensemble": ensemble, "mode": mode, "weights": weights}
 
     def ethanol(self, reading):

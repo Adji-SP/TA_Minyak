@@ -17,7 +17,8 @@ from pathlib import Path
 
 import cv2
 
-from .models import CHANNELS, CITROSCAN_SCHEMA, SENSOR_SCHEMA, SENSOR_UNITS, MeasurementError, vector
+from .color_space import REFERENCE_LAB, RGB
+from .models import CHANNELS, CITROSCAN_SCHEMA, SENSOR_SCHEMA, SENSOR_UNITS, MeasurementError, SampleMismatch, vector
 from .vision import LAB, RGB_MEAN, utcnow
 
 LOG = logging.getLogger(__name__)
@@ -63,6 +64,7 @@ class SampleSession:
     frame_width: int
     frame_height: int
     camera_settings: dict
+    measurement_cycle: str = ""
     roi: tuple = ()
     features: dict | None = None
     image_quality: dict | None = None
@@ -70,12 +72,15 @@ class SampleSession:
     reading: dict | None = None
     ethanol: dict | None = None
     fusion: dict | None = None
+    qc: dict | None = None
     color_error: str = ""
     ethanol_error: str = ""
     fusion_error: str = ""
 
     @property
     def validity(self):
+        if self.qc and self.qc["valid"]:
+            return "valid"
         if self.fusion and self.ethanol and self.color:
             return "valid"
         if self.image_quality and not self.image_quality["valid"]:
@@ -89,7 +94,10 @@ class SampleStore:
     COLUMNS = ("ID_Sampel", "Timestamp", "File_Gambar", "ROI", *RGB_MEAN, *LAB,
                "Kelas_Warna", "Probabilitas_Warna", "Estimasi_Etanol_Persen",
                "Timestamp_Sensor", "Timestamp_Prediksi_Etanol", "Kelas_Multimodal",
-               "Probabilitas_Multimodal", "Validitas", "Versi_Model", "File_Metadata")
+               "Probabilitas_Multimodal", "Validitas", "Versi_Model", "File_Metadata",
+               "Siklus_Pengukuran", "Versi_Kriteria", "Status_Warna", "Status_Etanol", "Hasil_QC", "Error_QC",
+               "Status_Pengukuran",
+               *RGB, *REFERENCE_LAB)
 
     def __init__(self, root):
         self.root = root
@@ -145,7 +153,7 @@ class SampleStore:
             db.execute("UPDATE counter SET value=? WHERE key=1", (number,))
         height, width = snapshot.frame.shape[:2]
         return SampleSession(f"S{number:03d}", snapshot.timestamp.isoformat(), f"captures/S{number:03d}.png",
-                             width, height, snapshot.settings)
+                             width, height, snapshot.settings, measurement_cycle=f"{number:03d}")
 
     def preserve_frame(self, session, frame):
         success, png = cv2.imencode(".png", frame, [cv2.IMWRITE_PNG_COMPRESSION, 1])
@@ -190,10 +198,14 @@ class SampleStore:
 
     def _export(self, db, kind):
         path = self.root / "data" / f"hasil_{kind}.csv"
-        if path.exists():
+        version = 2
+        stem = path.stem
+        while path.exists():
             with path.open(encoding="utf-8-sig", newline="") as stream:
-                if tuple(next(csv.reader(stream), ())) != self.COLUMNS:
-                    path = path.with_stem(path.stem + "_v2")
+                if tuple(next(csv.reader(stream), ())) == self.COLUMNS:
+                    break
+            path = path.with_stem(f"{stem}_v{version}")
+            version += 1
         rows = self._rows(db, kind)
         stream = io.StringIO(newline="")
         writer = csv.writer(stream)
@@ -203,7 +215,10 @@ class SampleStore:
             features = record["features"] or {}
             color, ethanol, fusion = (record[key] or {} for key in ("color", "ethanol", "fusion"))
             selected, reading = color.get("selected", {}), record["reading"] or {}
+            qc = record.get("qc") or {}
             sample_id = record["sample_id"]
+            legacy_qc_result = qc.get("multimodal", {}).get("final_result")
+            legacy_decision = legacy_qc_result in ("LAYAK", "TIDAK LAYAK")
             writer.writerow([
                 sample_id, record["captured_at"], record["image"], json.dumps(record["roi"]),
                 *(features.get(name) for name in RGB_MEAN + LAB),
@@ -213,6 +228,12 @@ class SampleStore:
                     name: result.get("model_version")
                     for name, result in (("color", color), ("ethanol", ethanol), ("fusion", fusion))
                 }), self._metadata_path(sample_id, kind),
+                record.get("measurement_cycle"), qc.get("criteria_version"),
+                qc.get("color_status", qc.get("color", {}).get("status")),
+                qc.get("ethanol_status", qc.get("ethanol", {}).get("status")),
+                qc.get("final_result", legacy_qc_result if legacy_decision else None), qc.get("error"),
+                qc.get("measurement_status", "COMPLETE" if legacy_decision else legacy_qc_result),
+                *(features.get(name) for name in RGB + REFERENCE_LAB),
             ])
         atomic_write(path, stream.getvalue().encode("utf-8"))
 
@@ -231,6 +252,7 @@ class JsonSensorAdapter:
         started = utcnow()
         request = {
             "sample_id": session.sample_id, "request_id": request_id,
+            "measurement_cycle": session.measurement_cycle,
             "capture_timestamp": session.captured_at, "requested_at": started.isoformat(),
             "schema": self.schema, "units": self.units, "calibration_version": model_version,
         }
@@ -249,9 +271,15 @@ class JsonSensorAdapter:
         raise MeasurementError("Tidak ada respons sensor untuk sampel ini")
 
     def validate(self, data, request, started):
-        keys = ("sample_id", "request_id", "schema", "units", "calibration_version")
-        if not isinstance(data, dict) or any(data.get(k) != request[k] for k in keys):
-            raise MeasurementError("Respons sensor tidak cocok dengan sampel atau kalibrasi")
+        identity = ("sample_id", "measurement_cycle", "request_id")
+        if not isinstance(data, dict):
+            raise MeasurementError("Respons sensor tidak valid")
+        if any(data.get(k) != request.get(k) for k in identity):
+            raise SampleMismatch("Respons sensor tidak cocok dengan sampel atau siklus")
+        calibration = ("schema", "units", "calibration_version")
+        if any(data.get(k) != request[k] for k in calibration):
+            raise MeasurementError("Respons sensor tidak cocok dengan kalibrasi")
+        keys = (*identity, *calibration)
         measured = parse_sensor_timestamp(data.get("timestamp"))
         age = (utcnow() - measured).total_seconds()
         if measured < started or not 0 <= age <= self.limits["max_age_seconds"]:
@@ -271,7 +299,7 @@ class JsonSensorAdapter:
         features = vector(data.get("features"), CHANNELS)
         if (features < 0).any() or (not production and (features == 0).any()):
             raise MeasurementError("Intensitas sensor di luar rentang")
-        reading = {**{k: data[k] for k in keys}, "timestamp": measured.isoformat(),
+        reading = {**{k: data.get(k) for k in keys}, "timestamp": measured.isoformat(),
                    "features": dict(zip(CHANNELS, map(float, features))), "quality": quality,
                    "source_version": source, "valid": True}
         if production:

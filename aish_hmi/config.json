@@ -23,7 +23,17 @@
     "min_laplacian_variance": null
   },
   "include_optional_features": true,
-  "color": {"mode": "single", "member": "rgb", "weights": {"rgb": 0.75, "lab": 0.25}},
+  "color": {"mode": "single", "member": "lbfgs_rgb", "ensemble_solver": "lbfgs", "weights": {"rgb": 0.75, "lab": 0.25}},
+  "qc": {
+    "version": null,
+    "accepted_color_classes": null,
+    "maximum_ethanol_percentage": null,
+    "ethanol_threshold": null,
+    "ethanol_operator": null,
+    "minimum_color_confidence": null,
+    "fusion_method": "AND",
+    "max_measurement_age_seconds": 30
+  },
   "sensor": {"timeout_seconds": 8, "max_age_seconds": 8},
   "citroscan": {"python": null, "model_dir": null, "sensor_module_dir": null},
   "fullscreen": false

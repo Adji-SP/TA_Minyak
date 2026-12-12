@@ -12,14 +12,13 @@ import unittest
 
 import cv2
 import numpy as np
-from sklearn.linear_model import LogisticRegression
 from threadpoolctl import threadpool_limits
 
 from aish_hmi.hmi import HMI, load_config
 from aish_hmi.measurement import MeasurementEngine
 from aish_hmi.models import CHANNELS, MeasurementError, Models, SENSOR_SCHEMA
 from aish_hmi.samples import JsonSensorAdapter, SampleStore, atomic_write, json_bytes
-from aish_hmi.vision import Camera, CameraFrame, FEATURE_VERSION, RGB, color_features, utcnow
+from aish_hmi.vision import Camera, CameraFrame, color_features, utcnow
 
 BASELINE = Path(__file__).resolve().parents[1] / "models"
 # A recorded AS7265x spectrum from Gabungan, S1-A, Pengukuran Ke- 1.
@@ -62,6 +61,8 @@ class IntegrationTest(unittest.TestCase):
         self.path = Path(self.tmp.name)
         self.config = load_config(None)
         self.config["sensor"].update(timeout_seconds=1, max_age_seconds=1)
+        self.config["qc"].update(version="fixture", accepted_color_classes=[0, 1],
+                                 ethanol_threshold=45, ethanol_operator="le")
         self.models = Models(BASELINE, self.config["color"])
         self.store = SampleStore(self.path)
         self.transport = JsonSensorAdapter(self.path / "sensor", self.config["sensor"])
@@ -70,23 +71,17 @@ class IntegrationTest(unittest.TestCase):
         self.limits = threadpool_limits(limits=1)
         self.addCleanup(self.limits.restore_original_limits)
 
-    def send_response(self, **overrides):
+    def send_response(self, sample_id, **overrides):
         requests = self.transport.directory / "requests"
-        wait_for(lambda: list(requests.glob("*.json")))
-        path = max(requests.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+        def matching():
+            return [path for path in requests.glob("*.json")
+                    if json.loads(path.read_text(encoding="utf-8"))["sample_id"] == sample_id]
+
+        wait_for(matching)
+        path = max(matching(), key=lambda p: p.stat().st_mtime_ns)
         request = json.loads(path.read_text(encoding="utf-8"))
         atomic_write(self.transport.directory / "responses" / path.name, json_bytes(response(request, **overrides)))
         return request
-
-    def install_test_fusion(self):
-        from aish_hmi.train import deploy
-        classifier = LogisticRegression().fit(np.array([[0] * 22, [1] * 22]), ["Fixture A", "Fixture B"])
-        deploy(self.path, "fusion", {"classifier": classifier}, approach="early",
-               target="fixture", vision_schema=FEATURE_VERSION, camera_features=RGB, roi_size=250,
-               sensor_schema=SENSOR_SCHEMA, blank=self.models.artifacts["ethanol"].manifest["blank"],
-               metrics={})
-        fusion = Models(self.path, self.config["color"]).artifacts["fusion"]
-        self.models.artifacts["fusion"] = fusion
 
     def test_tk_touch_navigation_and_measurement(self):
         try:
@@ -94,10 +89,10 @@ class IntegrationTest(unittest.TestCase):
         except tk.TclError as exc:
             self.skipTest(str(exc))
         root.withdraw()
-        self.install_test_fusion()
         camera = SimpleNamespace(start=lambda: None, snapshot=snapshot, close=lambda: None)
         ui = HMI(root, self.config, self.models, camera, self.engine, self.stop)
         self.addCleanup(ui.close)
+        self.assertEqual(ui.update_hasil_multimodal()[0], "Menunggu pengukuran")
 
         def touch(x, y):
             ui.handle_click(SimpleNamespace(x=x, y=y))
@@ -108,6 +103,7 @@ class IntegrationTest(unittest.TestCase):
         self.assertTrue(ui.canvas.find_withtag("preview"))
         self.assertEqual((ui.photo.width(), ui.photo.height()), (222, 222))
         touch(95, 423)  # Capture icon in the supplied WARNA artwork
+        self.assertEqual(ui.update_hasil_multimodal()[0], "Pengukuran berlangsung")
         wait_for(lambda: ui.sample is not None, root.update)
         sample_id = ui.sample.sample_id
         self.assertEqual(ui.sample.roi, (195, 115, 445, 365))
@@ -117,8 +113,9 @@ class IntegrationTest(unittest.TestCase):
         self.assertTrue(np.array_equal(stored_frame, frame()))
         touch(52, 42)
         touch(420, 230)
-        touch(236, 422)
-        self.assertEqual(self.send_response()["sample_id"], sample_id)
+        request = self.send_response(sample_id)
+        self.assertEqual(request["sample_id"], sample_id)
+        self.assertEqual(request["measurement_cycle"], ui.sample.measurement_cycle)
         wait_for(lambda: ui.pending is None, root.update)
         self.assertIsNotNone(ui.sample.ethanol, ui.sample.ethanol_error)
         self.assertEqual(ui.sample.validity, "valid")
@@ -126,13 +123,20 @@ class IntegrationTest(unittest.TestCase):
         touch(455, 310)
         self.assertEqual(ui.page, "multimodal")
         self.assertEqual((ui.photo.width(), ui.photo.height()), (223, 223))
-        self.assertIn("Fixture", ui.update_hasil_multimodal())
+        self.assertEqual(ui.update_hasil_multimodal()[0], "LAYAK")
         touch(80, 424)
         wait_for(lambda: ui.pending is None, root.update)
         with (self.path / "data" / "hasil_multimodal.csv").open(encoding="utf-8", newline="") as stream:
             rows = list(csv.DictReader(stream))
         self.assertEqual([r["ID_Sampel"] for r in rows], [sample_id])
         self.assertTrue((self.path / rows[0]["File_Gambar"]).exists())
+        saved = json.loads((self.path / rows[0]["File_Metadata"]).read_text())
+        self.assertEqual(saved["qc"]["criteria_version"], "fixture")
+        self.assertEqual(saved["qc"]["measurement_cycle"], request["measurement_cycle"])
+        self.assertEqual(saved["qc"]["measurement_status"], "COMPLETE")
+        self.assertEqual(saved["qc"]["final_result"], "LAYAK")
+        self.assertAlmostEqual(sum(saved["color"]["probabilities"]), 1)
+        self.assertEqual(rows[0]["Hasil_QC"], "LAYAK")
         touch(52, 42)
         touch(400, 410)
         self.assertEqual(ui.page, "profile")
@@ -144,13 +148,15 @@ class IntegrationTest(unittest.TestCase):
         self.assertIsNone(ui.sample.ethanol)
         self.assertIsNone(ui.sample.fusion)
         self.assertGreater(int(ui.sample.sample_id[1:]), int(sample_id[1:]))
+        self.send_response(ui.sample.sample_id)
+        wait_for(lambda: ui.pending is None, root.update)
 
     def test_sensor_rejects_mismatch_invalid_stale_and_missing(self):
         started = utcnow() - timedelta(milliseconds=100)
-        request = {"sample_id": "S001", "request_id": "new", "schema": SENSOR_SCHEMA,
+        request = {"sample_id": "S001", "measurement_cycle": "001", "request_id": "new", "schema": SENSOR_SCHEMA,
                    "units": "intensity", "calibration_version": "ethanol-test"}
         bad = (
-            {"sample_id": "S000"}, {"request_id": "old"}, {"units": "unknown"},
+            {"sample_id": "S000"}, {"measurement_cycle": "old"}, {"request_id": "old"}, {"units": "unknown"},
             {"timestamp": (started - timedelta(seconds=10)).isoformat()}, {"valid": False},
             {"timestamp": "2026-01-01T10:00:00"}, {"features": {}},
             {"quality": float("nan")}, {"source_version": ""},
@@ -162,7 +168,8 @@ class IntegrationTest(unittest.TestCase):
         self.config["sensor"]["timeout_seconds"] = 0.05
         invalid = self.engine.measure_ethanol(sample)
         self.assertEqual(invalid.validity, "invalid_sensor_or_model")
-        self.assertIsNone(invalid.ethanol)
+        self.assertFalse(invalid.ethanol["valid"])
+        self.assertIsNone(invalid.ethanol["ethanol_percentage"])
         self.assertIsNone(invalid.fusion)
 
     def test_missing_models_and_invalid_image_keep_capture(self):
@@ -175,6 +182,21 @@ class IntegrationTest(unittest.TestCase):
         self.assertEqual(bad.validity, "invalid_image")
         for sample in (good, bad):
             self.assertTrue((self.path / sample.image).is_file())
+
+    def test_packaged_models_load_all_presets_and_reject_corruption(self):
+        features = color_features(frame())
+        for solver in ("adam", "lbfgs"):
+            for mode in ("equal", "top_three", "fixed", "weighted"):
+                with self.subTest(solver=solver, mode=mode):
+                    self.config["color"].update(ensemble_solver=solver, mode=mode)
+                    result = self.models.color(features)
+                    self.assertEqual(len(result["members"]), 12)
+                    self.assertAlmostEqual(sum(result["weights"].values()), 1)
+                    self.assertAlmostEqual(sum(result["selected"]["probabilities"].values()), 1)
+        (self.path / "color.json").write_bytes((BASELINE / "color.json").read_bytes())
+        (self.path / "color.joblib").write_bytes(b"corrupted")
+        artifact = Models(self.path, self.config["color"], include_research_fusion=False)
+        self.assertNotIn("color", artifact.artifacts)
 
     def test_grouped_metrics_are_distinct_from_selected_ensemble(self):
         roi = frame()
@@ -191,7 +213,9 @@ class IntegrationTest(unittest.TestCase):
                            for key, w in self.config["color"]["weights"].items())
             self.assertAlmostEqual(expected, score)
         self.config["color"].update(mode="weighted")
-        self.models.artifacts["color"].manifest["ensemble_weights"] = {"rgb": 0.2, "lab": 0.8}
+        self.models.artifacts["color"].manifest["ensemble_presets"]["lbfgs"]["weighted"]["weights"] = {
+            "rgb": 0.2, "lab": 0.8,
+        }
         weighted = self.models.color(features)
         for label, score in weighted["selected"]["probabilities"].items():
             expected = (0.2 * baseline["members"]["rgb"]["probabilities"][label]

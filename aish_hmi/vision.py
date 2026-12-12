@@ -9,8 +9,9 @@ from datetime import datetime, timezone
 import cv2
 import numpy as np
 
+from .color_space import RGB, research_features
+
 LOG = logging.getLogger(__name__)
-RGB = ("R", "G", "B")
 RGB_MEAN = ("R_mean", "G_mean", "B_mean")
 LAB = ("L_star", "a_star", "b_star")
 LAB_MEAN_RGB = ("L_mean_rgb", "a_mean_rgb", "b_mean_rgb")
@@ -44,6 +45,7 @@ def color_features(roi, optional=True):
     features = dict(zip(RGB_MEAN + RGB + LAB + LAB_MEAN_RGB, map(float, (
         *mean, *rounded, *calculate_cielab(roi), *rounded_rgb_lab(rounded)[0],
     ))))
+    features.update({name: float(values[0]) for name, values in research_features(rounded).items()})
     if optional:
         pixel = np.asarray([[mean[::-1]]], dtype=np.float32) / 255
         hsv = cv2.cvtColor(pixel, cv2.COLOR_BGR2HSV)[0, 0]

@@ -10,15 +10,16 @@ Install Python, Tk, and V4L2 tools using the OS package manager. Then install th
 sudo apt install python3-venv python3-tk v4l-utils
 python3 -m venv .venv-aish
 .venv-aish/bin/python -m pip install -r aish_hmi/requirements.txt
-.venv-aish/bin/python -m aish_hmi --config aish_hmi/config.pi.json \
-  --state "$HOME/.local/share/aish-hmi"
+bash launch_hmi.sh
 ```
+
+After updating the GitHub checkout, run `bash launch_hmi.sh` from the repository root. You can also pass the path to the script from another directory. The launcher finds the code and models in its own checkout and accepts either `.venv-aish` or `.venv` there. It uses the current display, or the Pi's shared desktop `:0` when launched over SSH. HMI options such as `--config` and `--models` can be passed directly to the launcher. Relative paths in these options start at the repository root. Measurements default to `~/.local/share/aish-hmi`.
 
 Prepare a wheelhouse on Debian 13 ARM64 before installing offline. Download the wheels with `.venv-aish/bin/python -m pip download --only-binary=:all: -r aish_hmi/requirements.txt -d wheelhouse`, then use `pip install --no-index --find-links wheelhouse -r aish_hmi/requirements.txt`. For a Raspberry Pi image with distro OpenCV installed, `python3 -m venv --system-site-packages .venv-aish` can use that OpenCV build if the runtime package versions for NumPy, SciPy and scikit-learn match the artifact manifests. Install either the distro ImageTk package or the pinned Pillow wheel for Tkinter image rendering. Internet access is unnecessary after installation. [Debian Tk package](https://packages.debian.org/trixie/python3-tk) · [Debian V4L2 tools](https://packages.debian.org/trixie/v4l-utils)
 
-The Pi configuration uses the existing Citroscan sensor interpreter, driver, and model files in `~/Documents/citroscan` and `~/Documents/PLSR_Etanol`. Set these paths in a local config if the installation differs. Stop the legacy Citroscan UI before starting the new HMI so it has sole access to the acquisition hardware. The bridge loads the production model once and calls the existing `baca_sensor_etanol()` over the Pi’s I²C-connected AS7265x. The deployed driver uses gain 64, integration 49 cycles, the existing GPIO 17 illumination, and a three-second stabilization delay. The bridge records the 18 calibrated intensities in the channel order from the model config and runs the configured SNV, Savitzky–Golay, and 14-component PLSR. Both the driver file and the model/config have version fingerprints. Predictions outside the model’s declared 0–45% calibration range are rejected. The sensor quality input for fusion is the fraction of nonzero calibrated channels.
+The Pi configuration uses the existing Citroscan sensor interpreter, driver, and model files in `~/Documents/citroscan` and `~/Documents/PLSR_Etanol`. Set these paths in a local config if the installation differs. Stop the legacy Citroscan UI before starting the new HMI so it has sole access to the acquisition hardware. The bridge loads the production model once and calls the existing `baca_sensor_etanol()` over the Pi’s I²C-connected AS7265x. The deployed driver uses gain 64, integration 49 cycles, the existing GPIO 17 illumination, and a three-second stabilization delay. The bridge records the 18 calibrated intensities in the channel order from the model config and runs the configured SNV, Savitzky–Golay, and 14-component PLSR. Both the driver file and the model/config have version fingerprints. Predictions outside the model’s declared 0–45% calibration range are rejected.
 
-With `--config` omitted, the workstation HMI uses the packaged workbook model with the JSON adapter. The workbook PLSR and deployed Citroscan PLSR use different input schemas and preprocessing. The JSON adapter works with files under `--sensor-dir` or `<state>/sensor`. A service waits for `requests/<request_id>.json` and publishes `responses/<request_id>.json` by writing a temporary file beside it and renaming it after the write finishes. Copy the request’s `sample_id`, `request_id`, `schema`, `units` and `calibration_version`. Supply the following fields in the response.
+With `--config` omitted, the workstation HMI uses the packaged workbook model with the JSON adapter. The workbook PLSR and deployed Citroscan PLSR use different input schemas and preprocessing. The JSON adapter works with files under `--sensor-dir` or `<state>/sensor`. A service waits for `requests/<request_id>.json` and publishes `responses/<request_id>.json` by writing a temporary file beside it and renaming it after the write finishes. Copy the request’s `sample_id`, `measurement_cycle`, `request_id`, `schema`, `units` and `calibration_version`. Supply the following fields in the response.
 
 | Field | Value |
 | --- | --- |
@@ -30,6 +31,44 @@ With `--config` omitted, the workstation HMI uses the packaged workbook model wi
 
 Send a reading only when the sample identified in the request is in the sensor. The adapter checks identity, freshness, units, version and feature validity. On a new capture, the HMI assigns a fresh sample ID. It never transfers the previous sample’s ethanol or fusion result to the new sample.
 
+## Quality control
+
+Position the same physical sample for the camera and spectrometer before tapping Capture in WARNA. Capture begins one cycle, saves the full camera frame, runs color inference, and starts ethanol measurement in the background. Open MULTIMODAL to see the measured crop, sample ID, color and ethanol status, and QC decision. A failed ethanol acquisition can be retried from ETANOL while the same physical sample is still in position. Tap **Detail** on WARNA or press **F2** for classifier scores, ensemble weights, model versions and connection information.
+
+Copy `aish_hmi/config.pi.json` to a local configuration file and add a `qc` object with these fields. Run `bash launch_hmi.sh --config /path/to/local-pi.json`.
+
+| Field | Required value |
+| --- | --- |
+| `version` | Identifier for the validated acceptance criteria |
+| `accepted_color_classes` | Approved list of class IDs using 0 for Kuning Pucat and 1 for Kuning Kecoklatan |
+| `maximum_ethanol_percentage` | Validated maximum in percent, inclusive |
+| `minimum_color_confidence` | Optional minimum ANN score from 0 to 1, inclusive |
+| `fusion_method` | `AND` |
+| `max_measurement_age_seconds` | Maximum age of either reading at decision time. The default is 30 seconds |
+
+For legacy criteria that specify a strict or lower bound, set `ethanol_threshold` and `ethanol_operator` instead of `maximum_ethanol_percentage`. The supported operators are `lt`, `le`, `gt`, and `ge`. The maximum accepted reading is a research criterion. The 30-second default is an acquisition window used to reject stale readings.
+
+After the measurements pass identity, timestamp, and validity checks, the written AND policy from Sections 3.7.5–3.7.6 returns **LAYAK** only when both modalities pass. The inconsistent third row of Table 3.7 is resolved as **color FAIL + ethanol PASS → TIDAK LAYAK**. A missing policy gives `CONFIGURATION_REQUIRED`. While the camera and ethanol sensor are working, the HMI displays `MEASURING`. The saved `qc` record uses `measurement_status` for cycle state and `final_result` for a completed `LAYAK` or `TIDAK LAYAK` decision. Color probabilities are stored in class ID order `[0, 1]`. The score beside the color label comes from the ANN. The QC decision is a rule result.
+
+### Offline validation
+
+Use workbook nominal concentrations only with the separate simulation command. It joins the workbook to saved out-of-fold ANN predictions and writes counts by concentration. With approved criteria unset, the simulation records `CONFIGURATION_REQUIRED` for valid pairs. It omits QC accuracy because the workbook contains color labels and ethanol concentrations.
+
+```sh
+.venv-aish/bin/python -m aish_hmi.fusion_validation simulate needed/DATASET.xlsx \
+  --output aish_hmi/experiments/qc_reference_simulation
+```
+
+To score real paired measurements, collect independent laboratory ethanol values and QC labels in a CSV with columns `sample_id`, `measurement_cycle`, `reference_ethanol_percentage`, and `reference_qc_label`. Use `LAYAK` or `TIDAK LAYAK` for independently established QC labels. Leave it blank where only the reference ethanol value is available. Preserve leading zeros in the measurement cycle. Results include the number of pairs scored, MAE and RMSE in percentage points, and QC agreement metrics for eligible independent labels.
+
+```sh
+.venv-aish/bin/python -m aish_hmi.fusion_validation paired \
+  "$HOME/.local/share/aish-hmi/data/samples" independent_references.csv \
+  --output paired_qc_results
+```
+
+The checked-in reference simulation includes the held-out workbook color accuracy and identifies the separate workbook PLSR validation. The metrics for physical QC await independently labeled pairs.
+
 ## Automatic startup and rollback
 
 From the graphical session, first run the launch command interactively as the desktop user. For startup after login, create `~/.config/autostart/aish-hmi.desktop` with these contents, using your actual absolute paths. XDG autostart uses the current graphical session and its display credentials. [XDG autostart specification](https://specifications.freedesktop.org/autostart-spec/latest/)
@@ -38,26 +77,25 @@ From the graphical session, first run the launch command interactively as the de
 [Desktop Entry]
 Type=Application
 Name=AISH Citroscan
-Path=/home/aisfarah/aish-release
-Exec=/home/aisfarah/aish-release/.venv-aish/bin/python -m aish_hmi --config /home/aisfarah/aish-release/aish_hmi/config.pi.json --state /home/aisfarah/.local/share/aish-hmi
+Exec=/usr/bin/bash /home/aisfarah/Documents/TA_Minyak/TA_Minyak/launch_hmi.sh
 Terminal=false
 ```
 
-Keep each deployment in a versioned release directory and keep `--state` outside it. To roll back, quit the HMI with Escape, restore the previous desktop entry or repoint it to the previous release, then launch that release. Disabled startup can be represented by `Hidden=true` in the desktop entry. The HMI runs as the desktop user and does not require changes to existing SSH, VNC or Tailscale settings.
+For rollback, quit the HMI with Escape, restore the known-good Git revision in the checkout, then run the launcher again. Set `Hidden=true` in the desktop entry to disable automatic startup. Measurements are stored outside the checkout by default.
 
 ## Model deployment and evaluation
 
 Deploy the model’s `.joblib` and `.json` manifest together by staging a versioned model directory and restarting the HMI with `--models` pointing to it. The manifest records versions, SHA-256 and validation metrics. Use artifacts from a trusted release and match the recorded NumPy, SciPy and scikit-learn versions. The Citroscan bridge independently uses the existing sensor/model virtual environment and requires the scikit-learn version recorded by Citroscan. [scikit-learn persistence](https://scikit-learn.org/stable/model_persistence.html)
 
-- **RGB ANN.** Refit from all 1,100 labeled workbook rows. All 1,100 archived image means, rounded to 8-bit RGB, matched their workbook rows. Leave-one-concentration-out accuracy was **91.45%** and macro F1 was **90.18%**, measured against provisional spreadsheet labels. The optional RGB/CIELAB ensemble at 75/25 tied the RGB baseline on this split. Prediction probabilities appear beside the label. Grouped validation metrics appear in the evaluation boxes. Custom ensemble weights require their own validation.
-- **CIELAB.** The HMI displays the mean of pixelwise float OpenCV CIELAB over the camera ROI. The ensemble’s CIELAB member uses CIELAB converted from rounded mean RGB, computed the same way in training and inference.
+- **Color ANNs.** The packaged bundle contains all six workbook feature sets for Adam and L-BFGS. The Pi profile selects RGB L-BFGS. It reached **91.45%** accuracy and **90.18%** macro F1 against the workbook labels. Validation metrics are recorded separately from per-capture probabilities.
+- **CIELAB.** The HMI converts rounded mean RGB from the measurement ROI using the workbook's D65, 2° observer convention. The original pixelwise OpenCV Lab remains in the measurement metadata for comparison. All 1,100 rounded archive RGB means matched the workbook, and the reference CIELAB conversion reproduced every row within 1.2 × 10⁻¹³.
 - **Workbook PLSR.** The packaged workstation model uses the workbook’s measured blank reference, log₁₀(I₀/I) absorbance and scaled two-component PLSR. Leave-one-series-out evaluation on 300 readings across 30 containers yielded MAE **7.30** and RMSE **8.95** percentage points. On the production Pi config, models and performance come from the Citroscan deployment.
 
 Install the training dependencies and rebuild the packaged artifacts from the original data where available.
 
 ```sh
 .venv-aish/bin/python -m pip install -r aish_hmi/requirements-training.txt
-.venv-aish/bin/python -m aish_hmi.train color needed/DATASET.xlsx needed/SETDATA.zip
+.venv-aish/bin/python -m aish_hmi.train_epochs needed/DATASET.xlsx needed/SETDATA.zip --research
 .venv-aish/bin/python -m aish_hmi.train ethanol 'needed/Hasil Pengambilan Dataa.xlsx'
 ```
 
@@ -73,28 +111,14 @@ Each outer fold holds out one concentration. The trainer selects its epoch using
 
 Add `--compare-solvers` to train the same three variants with L-BFGS and compare equal, historical 75/25, and learned soft voting. For learned voting, each model contributes its class probability multiplied by its weight. The nonnegative weights sum to one and minimize log loss on the inner validation predictions. Each held-out concentration is scored with weights fitted without that concentration. The comparison directory contains the six fitted models and the per-fold and final weights.
 
-An HMI configuration can select the learned weights with `"color": {"mode": "weighted"}` when loading the comparison color artifact. With `"mode": "single"`, use `"member": "lbfgs_rgb"` to select RGB L-BFGS from the comparison artifact, or `"member": "rgb"` to select RGB Adam. Install the comparison color files alongside the production files for any other modalities in the chosen model directory.
-
-## Fusion experiment
-
-The checked-in artifacts contain no fusion classifier. Train only once the paired measurements and the research target have been verified. Supply one CSV row per physical sample. Include `sample_id`, `independent_group`, `image_path` (a full camera frame relative to the CSV), `color_label`, `ethanol_reference` (measured/reference percentage), the 18 ordered intensity columns, and the separate research target label. For workbook intensity, also include `sensor_quality`. With Citroscan, spectral preprocessing comes from the exact production calibration directory and channel completeness provides the quality feature. Put samples that share a preparation or batch in the same independent group.
-
-For example, substitute the verified column name for `RESEARCH_TARGET`.
-
-```sh
-.venv-aish/bin/python -m aish_hmi.train fusion verified_pairs.csv \
-  "$HOME/Documents/PLSR_Etanol" --sensor-schema citroscan \
-  --target RESEARCH_TARGET --approach hybrid --classifier logistic \
-  --roi-size 150 --output models-review
-```
-
-The script evaluates early, late and hybrid fusion with logistic regression, ANN, random forest, gradient boosting and stacking. The outer fold holds out an entire independent group. For late/hybrid models, training rows receive out-of-fold color probabilities and ethanol estimates generated without their group. Stacking builds its meta-model from another level of grouped held-out predictions. The script writes `fusion_comparison.csv` and exports the explicitly selected candidate. Changes to the candidate based on this comparison call for a separate final evaluation on untouched samples. Deploy the chosen fusion files alongside the color pair and the matching ethanol configuration when ready.
+The `--research` run uses `Numerik` as the target. Its outputs, including all 20 evaluation methods, confusion matrices, epoch loss, and per-fold weights, are in [the research evaluation report](experiments/color_research/README.md). Set `color.mode` to `single`, `equal`, `top_three`, `fixed`, or `weighted` in the Pi config. Single-member examples are `lbfgs_rgb`, `lbfgs_lab`, and `lbfgs_rgb_lab`. For ensemble presets, set `color.ensemble_solver` to `adam` or `lbfgs`. The fixed preset uses 60/20/20 for RGB, CIELAB, and RGB + CIELAB. The final learned policy uses one stored weight set chosen from grouped out-of-fold predictions across the whole workbook.
 
 ## Troubleshooting and acceptance
 
-- Run `v4l2-ctl --list-devices` and find the capture device. Codec and ISP entries alone cannot capture frames. Inspect its controls with `v4l2-ctl -d /dev/videoN --list-ctrls-menus`. Set the camera index, resolution, exposure, gain, auto controls, white balance and ROI in the HMI config. Auto/manual values depend on the driver. The application logs the result of each setting and the value read back, and records the actual frame size per capture. Confirm that control changes affect the live image on the bench.
+- Run `.venv-aish/bin/python -m aish_hmi.diagnostics --controls` to list the C922 device and its V4L2 controls. The research references for exposure and gain were **−5** and **3**. The Pi profile leaves those controls unset until the Linux equivalents have been verified on the bench. The app logs requested controls and driver readback. Validate the capture setup at approximately 13.74 cm, 6500 K illumination, a 3.69 V LED supply, and 30 mL sample volume.
+- Run `.venv-aish/bin/python -m aish_hmi.diagnostics --images /path/to/full-frame.png` on the Pi to report ROI-plus-inference latency and compare saved captures with the training RGB and CIELAB ranges. The HMI flags captures outside the observed training range.
 - Use the camera icon in WARNA with the physical sample positioned in the ROI. Confirm that the picture freezes with the sample ID and a label and probability appear. If the image is too dark or clipped, check the illumination and exposure. Blur filtering is available but disabled by default because the ROI can contain uniform liquid.
-- On ETANOL, start prediction with the same sample in the spectrometer. Check the sensor timestamp and measurement range. On MULTIMODAL, check that the photo, sample ID and timestamp match the capture. A missing modality or unavailable fusion model shows an incomplete status. Confirm that a new Capture clears both later results and that back navigation preserves the current sample.
-- Keep `data/samples.sqlite3`, `data/samples/`, `captures/`, and CSV exports together. The color stream logs each captured sample and updates its measurements by ID. Saving a valid multimodal result writes an independent snapshot for that ID. Existing legacy CSVs are preserved and a `_v2` export is used with older headers. SQLite persists the counter and lets the HMI regenerate exports after interruption.
-- Test camera disconnect/reconnect, invalid sensor data, saved-file traceability, and the actual 800 × 480 touchscreen. Automated integration tests run with `python -m unittest discover -s aish_hmi/tests -v` after installing the training requirements. The Tk test needs a graphical display and uses camera and fusion fixtures.
+- Check that the automated ethanol result uses the same sample ID and cycle as Capture. Check both signals against independently verified reference measurements before interpreting QC performance. Keep the color accuracy and any eventual QC accuracy separate.
+- Keep `data/samples.sqlite3`, `data/samples/`, `captures/`, and CSV exports together. Completed readings are exported automatically. The database and per-sample JSON include criteria version, modality statuses, decision and errors. New CSV schemas receive a version suffix when an older export exists.
+- Run `python -m unittest discover -s aish_hmi/tests -v` after installing the training requirements. The Tk integration test needs a graphical display and uses camera and sensor fixtures. Repeat the camera and sensor checks with the actual display and physical samples before using QC operationally.
 

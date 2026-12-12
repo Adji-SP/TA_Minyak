@@ -1,0 +1,16 @@
+{
+  "mode": "SIMULATION_ONLY",
+  "ethanol_input": "DATA 1126 nominal reference concentration",
+  "color_member": "lbfgs_rgb",
+  "rows": 1100,
+  "criteria_configured": false,
+  "color_label_agreement_accuracy": 0.9145454545454546,
+  "qc_metrics": null,
+  "qc_metrics_reason": "Independent QC reference labels were unavailable",
+  "simulated_ethanol_metrics": null,
+  "separate_workbook_plsr_validation": {
+    "method": "leave-one-workbook-series-out; nominal ethanol concentration",
+    "mae_pp": 7.295213641688917,
+    "rmse_pp": 8.946759193288488
+  }
+}

@@ -18,6 +18,8 @@ Use a Python virtual environment with Jupyter, numpy, pandas, scipy, scikit-lear
 
 ## AISH touchscreen
 
+On the Raspberry Pi, run `bash launch_hmi.sh` from this checkout after the one-time Python setup.
+
 The [AISH HMI guide](aish_hmi/README.md) covers the Tkinter application, Raspberry Pi deployment, color and ethanol model artifacts, and paired-data fusion experiments.
 
 ## Research limitations

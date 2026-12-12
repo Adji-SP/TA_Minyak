@@ -6,12 +6,12 @@
     "width": 1920,
     "height": 1080,
     "roi_size": 150,
-    "gain": 15,
     "auto_white_balance": 0,
     "white_balance": 6500,
     "auto_focus": 0,
     "focus": 30
   },
+  "color": {"member": "lbfgs_rgb"},
   "sensor": {"timeout_seconds": 15, "max_age_seconds": 10},
   "citroscan": {
     "python": "~/Documents/citroscan/.venv/bin/python",

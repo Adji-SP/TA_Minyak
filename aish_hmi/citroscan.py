@@ -128,7 +128,7 @@ def serve(args, stop):
                 archived = archive / path.name
                 os.replace(path, archived)
                 request = json.loads(archived.read_text(encoding="utf-8"))
-                fields = ("sample_id", "request_id", "schema", "units", "calibration_version")
+                fields = ("sample_id", "measurement_cycle", "request_id", "schema", "units", "calibration_version")
                 identity = {key: request[key] for key in fields}
                 requested = parse_sensor_timestamp(request["requested_at"])
                 now = utcnow()

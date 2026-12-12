@@ -6,12 +6,14 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
+from sklearn.metrics import confusion_matrix
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from threadpoolctl import threadpool_limits
 
+from .color_space import CLASS_NAMES, FEATURE_SETS, REFERENCE_LAB, research_features
 from .samples import atomic_write
 from .train import BASE, LABELS, ann, audit_rgb, classification_metrics, deploy, digest, folds
 from .vision import FEATURE_VERSION, LAB_MEAN_RGB, RGB, rounded_rgb_lab
@@ -38,13 +40,14 @@ class EpochFit:
         self.scaler = StandardScaler().fit(x)
         self.x = self.scaler.transform(x)
         self.y = y
+        self.classes = class_order(y)
         params = PARAMETERS.copy()
         # A persistent RNG gives a reproducible but different shuffle each epoch.
         rng = np.random.RandomState(params.pop("random_seed"))
         self.estimator = MLPClassifier(**params, random_state=rng)
 
     def step(self):
-        self.estimator.partial_fit(self.x, self.y, classes=CLASSES)
+        self.estimator.partial_fit(self.x, self.y, classes=self.classes)
 
     def score(self, data=None):
         x, y = (self.x, self.y) if data is None else data
@@ -54,8 +57,12 @@ class EpochFit:
         return make_pipeline(self.scaler, self.estimator)
 
 
+def class_order(y):
+    return np.array([0, 1]) if y.dtype.kind in "iu" else CLASSES
+
+
 def totals(y, probs):
-    indices = np.searchsorted(CLASSES, y)
+    indices = np.searchsorted(class_order(y), y)
     selected = probs[np.arange(len(y)), indices]
     loss = -np.log(np.clip(selected, np.finfo(float).eps, 1)).sum()
     correct = (probs.argmax(axis=1) == indices).sum()
@@ -74,7 +81,7 @@ def add_history(history, context, phase, epoch, train, validation=None):
 def select_epoch(x, y, groups, splits, args, history, context):
     partitions = []
     for train, validation in splits:
-        if set(y[train]) != LABELS:
+        if len(set(y[train])) != 2:
             raise ValueError("Inner training fold is missing a class")
         fit = EpochFit(x[train], y[train])
         partitions.append((fit, (fit.scaler.transform(x[validation]), y[validation])))
@@ -145,17 +152,18 @@ def fit_models(datasets, y, groups, splits, args, history, selections, held_out)
     return models, inner_oof
 
 
-def learn_weights(y, predictions):
+def learn_weights(y, predictions, regularization=0):
     """Minimize inner validation log loss on the simplex of model weights."""
     matrix = np.stack(list(predictions.values()), axis=2)
-    truth = matrix[np.arange(len(y)), np.searchsorted(CLASSES, y)]
+    truth = matrix[np.arange(len(y)), np.searchsorted(class_order(y), y)]
     count = truth.shape[1]
+    uniform = np.full(count, 1 / count)
 
     def objective(weights):
         correct_probability = np.clip(truth @ weights, 1e-12, 1)
-        return -np.log(correct_probability).mean()
+        return -np.log(correct_probability).mean() + regularization * np.square(weights - uniform).sum()
 
-    fit = minimize(objective, np.full(count, 1 / count), method="SLSQP", bounds=[(0, 1)] * count,
+    fit = minimize(objective, uniform, method="SLSQP", bounds=[(0, 1)] * count,
                    constraints={"type": "eq", "fun": lambda w: w.sum() - 1},
                    options={"ftol": 1e-10, "maxiter": 500})
     if not fit.success or not np.isfinite(fit.x).all() or not np.isclose(fit.x.sum(), 1):
@@ -170,15 +178,19 @@ def combine_probabilities(predictions, weights):
 
 def write_comparison(args, data, y, groups, oof):
     predictions, per_group, metrics = [], [], {}
+    classes = class_order(y)
+    brown = 1 if args.research else 0
     for name, probs in oof.items():
-        predicted = CLASSES[probs.argmax(axis=1)]
+        predicted = classes[probs.argmax(axis=1)]
+        if args.research:
+            predicted = (probs[:, 1] >= .5).astype(int)
         loss, _, count = totals(y, probs)
         metrics[name] = {**classification_metrics(y, predicted), "log_loss": float(loss / count)}
         for i, record in enumerate(data["No"]):
             predictions.append({
                 "model": name, "record": record, "concentration": groups[i],
                 "label": y[i], "predicted": predicted[i],
-                "probability_kuning_kecoklatan": probs[i, 0], "probability_kuning_pucat": probs[i, 1],
+                "probability_kuning_kecoklatan": probs[i, brown], "probability_kuning_pucat": probs[i, 1 - brown],
             })
         for group in np.unique(groups):
             mask = groups == group
@@ -190,7 +202,35 @@ def write_comparison(args, data, y, groups, oof):
     write_table(args.output, "predictions", predictions)
     write_table(args.output, "per_concentration", per_group)
     write_table(args.output, "metrics", [{"model": name, **values} for name, values in metrics.items()])
+    if args.research:
+        write_table(args.output, "confusion_matrices", [
+            {"model": name, "actual": actual, "predicted": guess, "count": int(count[actual, guess])}
+            for name, p in oof.items()
+            for count in [confusion_matrix(y, (p[:, 1] >= .5).astype(int), labels=[0, 1])]
+            for actual in (0, 1) for guess in (0, 1)
+        ])
     return metrics
+
+
+def research_presets(y, predictions):
+    presets = {}
+    for solver, prefix in (("adam", ""), ("lbfgs", "lbfgs_")):
+        six = {prefix + name: predictions[prefix + name] for name in FEATURE_SETS}
+        candidates = {
+            "equal": {name: 1 / 6 for name in six},
+            "top_three": {prefix + name: 1 / 3 for name in ("rgb", "lab", "rgb_lab")},
+            "fixed": {prefix + "rgb": .6, prefix + "lab": .2, prefix + "rgb_lab": .2},
+            "weighted": learn_weights(y, six, regularization=.01),
+        }
+        presets[solver] = {name: {"weights": weights, "metric_key": f"{solver}_{name}"}
+                           for name, weights in candidates.items()}
+    return presets
+
+
+def research_weight_rows(presets, held_out):
+    return [{"outer_test_concentration": held_out, "solver": solver, "mode": mode, "member": member, "weight": weight}
+            for solver, modes in presets.items() for mode, spec in modes.items()
+            for member, weight in spec["weights"].items()]
 
 
 def train(args):
@@ -204,13 +244,34 @@ def train(args):
         raise ValueError("Invalid RGB values, concentration groups or label mapping in DATA 1126")
     if audit_rgb(data, args.images):
         raise ValueError("Workbook RGB values do not match the rounded means of the archived images")
-    lab = rounded_rgb_lab(x)
-    datasets = {"rgb": x, "lab": lab, "rgb_lab": np.column_stack((x, lab))}
     columns = dict(FEATURES)
+    extra_metadata = {}
+    if args.research:
+        y = data["Numerik"].to_numpy(int)
+        computed = research_features(x)
+        reference_lab = np.column_stack([computed[name] for name in REFERENCE_LAB])
+        lab_error = np.abs(reference_lab - data[["L_star", "a_star", "b_star"]].to_numpy(float))
+        if not np.isfinite(lab_error).all() or lab_error.max() > 1e-7:
+            raise ValueError(f"Workbook CIELAB disagrees with the reference conversion: {lab_error.max():g}")
+        columns = dict(FEATURE_SETS)
+        datasets = {name: np.column_stack([computed[key] for key in keys]) for name, keys in columns.items()}
+        extra_metadata = {
+            "class_names": CLASS_NAMES, "target": "Numerik", "preprocessing": "rounded sRGB, D65 2° reference CIELAB, linear chromaticity, HSV H/S in [0, 1]",
+            "workbook_lab_max_absolute_error": dict(zip(REFERENCE_LAB, map(float, lab_error.max(axis=0)))),
+            "training_domain": {k: [float(computed[k].min()), float(computed[k].max())] for k in RGB + REFERENCE_LAB},
+        }
+    else:
+        lab = rounded_rgb_lab(x)
+        datasets = {"rgb": x, "lab": lab, "rgb_lab": np.column_stack((x, lab))}
     if args.compare_solvers:
         datasets.update({f"lbfgs_{name}": arr for name, arr in datasets.items()})
-        columns.update({f"lbfgs_{name}": features for name, features in FEATURES.items()})
-    methods = [*datasets, EQUAL, WEIGHTED, HISTORICAL] if args.compare_solvers else list(datasets)
+        columns.update({f"lbfgs_{name}": features for name, features in columns.items()})
+    methods = list(datasets)
+    if args.research:
+        methods.extend(f"{solver}_{mode}" for solver in ("adam", "lbfgs")
+                       for mode in ("equal", "top_three", "fixed", "weighted"))
+    elif args.compare_solvers:
+        methods.extend((EQUAL, WEIGHTED, HISTORICAL))
     oof = {name: np.empty((len(y), len(CLASSES))) for name in methods}
     history, selections, fold_weights = [], [], []
     for tr, te in folds(y, groups, classification=True):
@@ -219,7 +280,13 @@ def train(args):
         models, val_probs = fit_models(inputs, y[tr], groups[tr], inner_folds(y[tr], groups[tr]), args,
                                        history, selections, held_out)
         test_probs = {name: model.predict_proba(datasets[name][te]) for name, model in models.items()}
-        if args.compare_solvers:
+        if args.research:
+            presets = research_presets(y[tr], val_probs)
+            fold_weights.extend(research_weight_rows(presets, held_out))
+            for modes in presets.values():
+                for spec in modes.values():
+                    test_probs[spec["metric_key"]] = combine_probabilities(test_probs, spec["weights"])
+        elif args.compare_solvers:
             weights = learn_weights(y[tr], val_probs)
             fold_weights.append({"outer_test_concentration": held_out, **weights})
             test_probs[WEIGHTED] = combine_probabilities(test_probs, weights)
@@ -233,7 +300,13 @@ def train(args):
     final_epochs = {row["model"]: row["selected_epoch"] for row in selections
                     if row["outer_test_concentration"] == "full_data"}
     ensemble_metadata = {}
-    if args.compare_solvers:
+    if args.research:
+        presets = research_presets(y, full_probs)
+        fold_weights.extend(research_weight_rows(presets, "full_data"))
+        write_table(args.output, "ensemble_weights", fold_weights)
+        ensemble_metadata = {"ensemble_presets": presets,
+                             "weight_selection": "grouped inner out-of-fold log loss plus 0.01 squared distance from equal weights"}
+    elif args.compare_solvers:
         full_weights = learn_weights(y, full_probs)
         fold_weights.append({"outer_test_concentration": "full_data", **full_weights})
         write_table(args.output, "ensemble_weights", fold_weights)
@@ -249,7 +322,7 @@ def train(args):
         training_inputs={args.workbook.name: digest(args.workbook), args.images.name: digest(args.images)},
         training_parameters={**PARAMETERS, "max_epochs": args.max_epochs, "patience": args.patience},
         selected_epochs=final_epochs, metrics=metrics,
-        **ensemble_metadata,
+        **ensemble_metadata, **extra_metadata,
     )
 
 
@@ -266,11 +339,15 @@ def main():
     parser.add_argument("images", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--compare-solvers", action="store_true", help="Include L-BFGS and weighted voting")
+    parser.add_argument("--research", action="store_true", help="Train the six workbook ANN feature configurations")
     parser.add_argument("--max-epochs", type=positive_int, default=500)
     parser.add_argument("--patience", type=positive_int, default=30)
     args = parser.parse_args()
+    if args.research:
+        args.compare_solvers = True
     if args.output is None:
-        args.output = BASE / "experiments" / ("color_comparison" if args.compare_solvers else "color_adam")
+        args.output = (BASE / "experiments" / "color_research" if args.research else
+                       BASE / "experiments" / ("color_comparison" if args.compare_solvers else "color_adam"))
     with threadpool_limits(limits=1):
         train(args)
 

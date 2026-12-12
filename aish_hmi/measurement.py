@@ -1,8 +1,10 @@
 ﻿"""Measurement operations run outside the Tkinter thread."""
 from dataclasses import replace
 
-from .models import MeasurementError, SENSOR_SCHEMA
-from .vision import color_features, get_center_roi, image_quality
+from .color_space import CLASS_NAMES, REFERENCE_LAB, RGB
+from .models import MeasurementError, SampleMismatch
+from .quality import AcceptanceCriteria, DECISIONS, evaluate_quality, measurement_time
+from .vision import color_features, get_center_roi, image_quality, utcnow
 
 
 class MeasurementEngine:
@@ -13,6 +15,13 @@ class MeasurementEngine:
         self.sensor = sensor
         self.stop = stop
         self.citroscan = citroscan
+        self.criteria = AcceptanceCriteria.parse(config["qc"])
+        self.max_age = config["qc"]["max_measurement_age_seconds"]
+
+    def update_quality(self, sample, *, mismatch=False):
+        sample.qc = evaluate_quality(sample.sample_id, sample.measurement_cycle, utcnow().isoformat(),
+                                     sample.color, sample.ethanol, self.criteria, max_age_seconds=self.max_age,
+                                     error=sample.color_error or sample.ethanol_error or None, mismatch=mismatch)
 
     def capture(self, snapshot):
         sample = self.store.start(snapshot)
@@ -22,50 +31,60 @@ class MeasurementEngine:
         sample.features = color_features(roi, self.config["include_optional_features"])
         if sample.image_quality["valid"]:
             try:
-                sample.color = self.models.color(sample.features)
+                color = self.models.color(sample.features)
+                selected = color["selected"]
+                sample.color = {
+                    **color, "sample_id": sample.sample_id,
+                    "measurement_cycle": sample.measurement_cycle, "timestamp": sample.captured_at, "valid": True,
+                    "rgb": [sample.features[key] for key in RGB],
+                    "cielab": [sample.features[key] for key in REFERENCE_LAB],
+                    "predicted_class": next(key for key, label in CLASS_NAMES.items() if label == selected["label"]),
+                    "predicted_label": selected["label"],
+                    "probabilities": [selected["probabilities"][label] for label in CLASS_NAMES.values()],
+                }
             except MeasurementError as exc:
                 sample.color_error = str(exc)
         else:
             sample.color_error = "; ".join(sample.image_quality["issues"])
+        self.update_quality(sample)
         self.store.save(sample)
         return sample
 
     def measure_ethanol(self, sample):
         updated = replace(sample, reading=None, ethanol=None, fusion=None, ethanol_error="", fusion_error="")
+        mismatch = False
+        identity = {"sample_id": sample.sample_id, "measurement_cycle": sample.measurement_cycle}
         try:
+            measurement_time(sample.captured_at, utcnow(), self.max_age)
             if self.citroscan is not None:
                 updated.reading = self.citroscan.acquire_live(updated, self.stop)
-                updated.ethanol = self.citroscan.estimate(updated.reading)
+                estimate = self.citroscan.estimate(updated.reading)
             else:
                 artifact = self.models.require("ethanol", "etanol")
                 updated.reading = self.sensor.acquire(updated, artifact.version, self.stop)
-                updated.ethanol = self.models.ethanol(updated.reading)
-        except (OSError, MeasurementError) as exc:
+                estimate = self.models.ethanol(updated.reading)
+            updated.ethanol = {
+                **estimate, **{key: updated.reading.get(key) for key in identity}, "valid": True,
+                "ethanol_percentage": estimate["value"], "estimated_percentage": estimate["value"],
+                "measurement_timestamp": updated.reading["timestamp"],
+            }
+        except (OSError, ValueError) as exc:
             updated.ethanol_error = str(exc)
-        if updated.ethanol and updated.color:
-            try:
-                fusion = self.models.require("fusion", "multimodal")
-                if updated.reading["schema"] != fusion.manifest["sensor_schema"]:
-                    raise MeasurementError("Skema sensor tidak cocok dengan model multimodal")
-                if updated.reading["schema"] == SENSOR_SCHEMA and fusion.manifest["blank"] != artifact.manifest["blank"]:
-                    raise MeasurementError("Kalibrasi etanol dan multimodal berbeda")
-                if updated.reading["schema"] != SENSOR_SCHEMA and (
-                        fusion.manifest["calibration_version"] != updated.reading["calibration_version"]):
-                    raise MeasurementError("Versi kalibrasi Citroscan dan multimodal berbeda")
-                if updated.reading["quality"] is None:
-                    raise MeasurementError("Skor kualitas sensor belum tersedia")
-                calibrated_roi = fusion.manifest["roi_size"]
-                x1, y1, x2, y2 = updated.roi
-                if x2 - x1 != calibrated_roi or y2 - y1 != calibrated_roi:
-                    raise MeasurementError("Ukuran ROI tidak cocok dengan model multimodal")
-                updated.fusion = self.models.fuse(updated.features, updated.reading)
-            except MeasurementError as exc:
-                updated.fusion_error = str(exc)
-        self.store.save(updated, multimodal=False)
+            mismatch = isinstance(exc, SampleMismatch)
+            updated.ethanol = {**identity, "ethanol_percentage": None, "timestamp": utcnow().isoformat(),
+                               "valid": False, "error": str(exc)}
+        self.update_quality(updated, mismatch=mismatch)
+        self.store.save(updated, multimodal=bool(updated.color and updated.ethanol["valid"]))
+        return updated
+
+    def reset_ethanol(self, sample):
+        updated = replace(sample, reading=None, ethanol=None, fusion=None, ethanol_error="", fusion_error="")
+        self.update_quality(updated)
+        self.store.save(updated)
         return updated
 
     def save_multimodal(self, sample):
-        if sample.validity != "valid":
-            raise MeasurementError("Lengkapi pengukuran dan prediksi multimodal terlebih dahulu")
+        if not sample.qc or sample.qc["final_result"] not in DECISIONS:
+            raise MeasurementError("Lengkapi pengukuran dan kriteria QC terlebih dahulu")
         self.store.save(sample, multimodal=True)
 
