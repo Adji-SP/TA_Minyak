@@ -1,0 +1,85 @@
+{
+  "kind": "color",
+  "format": 1,
+  "version": "color-v1-ab6eff04b34a",
+  "libraries": {
+    "scikit-learn": "1.7.1",
+    "numpy": "2.1.2",
+    "scipy": "1.14.1"
+  },
+  "sha256": "756f769490fbe0e422918dc308d7978dcd466b52eb2118b8d583654d0efec6f2",
+  "trained_at": "2026-12-10T13:01:14.434563+00:00",
+  "vision_schema": "aish-vision-v1",
+  "features": {
+    "rgb": [
+      "R",
+      "G",
+      "B"
+    ],
+    "lab": [
+      "L_mean_rgb",
+      "a_mean_rgb",
+      "b_mean_rgb"
+    ],
+    "rgb_lab": [
+      "R",
+      "G",
+      "B",
+      "L_mean_rgb",
+      "a_mean_rgb",
+      "b_mean_rgb"
+    ]
+  },
+  "validation": "outer leave-one-concentration-out; inner three stratified group folds select epoch by log loss",
+  "label_source": "DATA 1126 provisional spreadsheet labels",
+  "rows": 1100,
+  "training_inputs": {
+    "DATASET.xlsx": "cf176731c2480e32a2726fea272c818a490484d00e1c1bffa72d92b09916d897",
+    "SETDATA.zip": "3f6a0b1b6b676e9dfb2bd702baed675dab1da13dd07bfb579f017c57ce22e649"
+  },
+  "training_parameters": {
+    "hidden_layer_sizes": [
+      8,
+      4
+    ],
+    "activation": "relu",
+    "solver": "adam",
+    "learning_rate_init": 0.001,
+    "batch_size": 32,
+    "alpha": 0.01,
+    "random_seed": 42,
+    "max_epochs": 500,
+    "patience": 30
+  },
+  "selected_epochs": {
+    "rgb": 193,
+    "lab": 136,
+    "rgb_lab": 101
+  },
+  "metrics": {
+    "rgb": {
+      "accuracy": 0.9145454545454546,
+      "balanced_accuracy": 0.8822055137844611,
+      "precision": 0.9408805031446541,
+      "recall": 0.8822055137844611,
+      "f1": 0.9018215240641712,
+      "log_loss": 0.15628320348272912
+    },
+    "lab": {
+      "accuracy": 0.860909090909091,
+      "balanced_accuracy": 0.8379633105588508,
+      "precision": 0.8568925939350006,
+      "recall": 0.8379633105588508,
+      "f1": 0.8457343202181535,
+      "log_loss": 0.29897406561983175
+    },
+    "rgb_lab": {
+      "accuracy": 0.73,
+      "balanced_accuracy": 0.6278195488721805,
+      "precision": 0.8512024048096192,
+      "recall": 0.6278195488721805,
+      "f1": 0.6161884588680202,
+      "log_loss": 0.4269321356004439
+    }
+  }
+}

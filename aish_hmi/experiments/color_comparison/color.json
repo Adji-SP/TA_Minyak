@@ -1,0 +1,160 @@
+{
+  "kind": "color",
+  "format": 1,
+  "version": "color-v1-4d609e690992",
+  "libraries": {
+    "scikit-learn": "1.7.1",
+    "numpy": "2.1.2",
+    "scipy": "1.14.1"
+  },
+  "sha256": "accf26b54d4a2461bb9c756e876adac67baac3bcfbf66aa49864e9bfc7674742",
+  "trained_at": "2026-12-12T05:02:01.930707+00:00",
+  "vision_schema": "aish-vision-v1",
+  "features": {
+    "rgb": [
+      "R",
+      "G",
+      "B"
+    ],
+    "lab": [
+      "L_mean_rgb",
+      "a_mean_rgb",
+      "b_mean_rgb"
+    ],
+    "rgb_lab": [
+      "R",
+      "G",
+      "B",
+      "L_mean_rgb",
+      "a_mean_rgb",
+      "b_mean_rgb"
+    ],
+    "lbfgs_rgb": [
+      "R",
+      "G",
+      "B"
+    ],
+    "lbfgs_lab": [
+      "L_mean_rgb",
+      "a_mean_rgb",
+      "b_mean_rgb"
+    ],
+    "lbfgs_rgb_lab": [
+      "R",
+      "G",
+      "B",
+      "L_mean_rgb",
+      "a_mean_rgb",
+      "b_mean_rgb"
+    ]
+  },
+  "validation": "outer leave-one-concentration-out; inner three stratified group folds select epoch by log loss",
+  "label_source": "DATA 1126 provisional spreadsheet labels",
+  "rows": 1100,
+  "training_inputs": {
+    "DATASET.xlsx": "cf176731c2480e32a2726fea272c818a490484d00e1c1bffa72d92b09916d897",
+    "SETDATA.zip": "3f6a0b1b6b676e9dfb2bd702baed675dab1da13dd07bfb579f017c57ce22e649"
+  },
+  "training_parameters": {
+    "hidden_layer_sizes": [
+      8,
+      4
+    ],
+    "activation": "relu",
+    "solver": "adam",
+    "learning_rate_init": 0.001,
+    "batch_size": 32,
+    "alpha": 0.01,
+    "random_seed": 42,
+    "max_epochs": 500,
+    "patience": 30
+  },
+  "selected_epochs": {
+    "rgb": 193,
+    "lab": 136,
+    "rgb_lab": 101
+  },
+  "metrics": {
+    "rgb": {
+      "accuracy": 0.9145454545454546,
+      "balanced_accuracy": 0.8822055137844611,
+      "precision": 0.9408805031446541,
+      "recall": 0.8822055137844611,
+      "f1": 0.9018215240641712,
+      "log_loss": 0.15628320348272912
+    },
+    "lab": {
+      "accuracy": 0.860909090909091,
+      "balanced_accuracy": 0.8379633105588508,
+      "precision": 0.8568925939350006,
+      "recall": 0.8379633105588508,
+      "f1": 0.8457343202181535,
+      "log_loss": 0.29897406561983175
+    },
+    "rgb_lab": {
+      "accuracy": 0.73,
+      "balanced_accuracy": 0.6278195488721805,
+      "precision": 0.8512024048096192,
+      "recall": 0.6278195488721805,
+      "f1": 0.6161884588680202,
+      "log_loss": 0.4269321356004439
+    },
+    "lbfgs_rgb": {
+      "accuracy": 0.9145454545454546,
+      "balanced_accuracy": 0.8822055137844611,
+      "precision": 0.9408805031446541,
+      "recall": 0.8822055137844611,
+      "f1": 0.9018215240641712,
+      "log_loss": 0.16100201671341613
+    },
+    "lbfgs_lab": {
+      "accuracy": 0.9136363636363637,
+      "balanced_accuracy": 0.8809523809523809,
+      "precision": 0.9403266331658291,
+      "recall": 0.8809523809523809,
+      "f1": 0.9007023055119248,
+      "log_loss": 0.4902800568333916
+    },
+    "lbfgs_rgb_lab": {
+      "accuracy": 0.9945454545454545,
+      "balanced_accuracy": 0.9957203994293866,
+      "precision": 0.9925925925925926,
+      "recall": 0.9957203994293866,
+      "f1": 0.9941196595817474,
+      "log_loss": 0.024661044697111386
+    },
+    "ensemble_equal": {
+      "accuracy": 0.9145454545454546,
+      "balanced_accuracy": 0.8822055137844611,
+      "precision": 0.9408805031446541,
+      "recall": 0.8822055137844611,
+      "f1": 0.9018215240641712,
+      "log_loss": 0.16228834015876265
+    },
+    "ensemble_learned": {
+      "accuracy": 0.9145454545454546,
+      "balanced_accuracy": 0.8822055137844611,
+      "precision": 0.9408805031446541,
+      "recall": 0.8822055137844611,
+      "f1": 0.9018215240641712,
+      "log_loss": 0.1620291962551135
+    },
+    "ensemble_lbfgs_75_25": {
+      "accuracy": 0.9145454545454546,
+      "balanced_accuracy": 0.8822055137844611,
+      "precision": 0.9408805031446541,
+      "recall": 0.8822055137844611,
+      "f1": 0.9018215240641712,
+      "log_loss": 0.1774632088931192
+    }
+  },
+  "ensemble_weights": {
+    "rgb": 9.064933036736788e-17,
+    "lab": 6.998835707270111e-17,
+    "rgb_lab": 6.182537873671098e-19,
+    "lbfgs_rgb": 0.9999999999999998,
+    "lbfgs_lab": 0.0,
+    "lbfgs_rgb_lab": 0.0
+  },
+  "weight_selection": "simplex log-loss minimization on inner out-of-fold predictions"
+}

@@ -1,6 +1,6 @@
 ﻿# AISH / Citroscan touchscreen
 
-Run commands from the repository root. The application uses the supplied COVER, MENU, WARNA, ETANOL and MULTIMODAL PNG backgrounds at 800 × 480. PROFILE uses a fallback message until `aish_hmi/assets/images/PENGEMBANG.png` is available. Capture freezes the exact measured frame, and the refresh icon returns to the live camera. The multimodal page always shows the measured frame.
+Run commands from the repository root. The application uses the supplied COVER, MENU, WARNA, ETANOL and MULTIMODAL PNG backgrounds at 800 × 480. PROFILE uses a fallback message until `aish_hmi/assets/images/PENGEMBANG.png` is available. The color screen shows the live center crop and freezes the measured crop after capture. The refresh icon returns to the live crop, and the multimodal screen shows the same measured crop. The Pi profile requests MJPG at 1920 × 1080 and uses a 150 × 150 center crop, matching `capture25.py`. The saved measurement record includes the full frame and the crop coordinates.
 
 ## Debian 13 ARM64 setup
 
@@ -61,6 +61,20 @@ Install the training dependencies and rebuild the packaged artifacts from the or
 .venv-aish/bin/python -m aish_hmi.train ethanol 'needed/Hasil Pengambilan Dataa.xlsx'
 ```
 
+### Epoch-based color experiments
+
+Run the Adam trainer to compare RGB, CIELAB converted from rounded mean RGB, and RGB + CIELAB.
+
+```sh
+.venv-aish/bin/python -m aish_hmi.train_epochs needed/DATASET.xlsx needed/SETDATA.zip
+```
+
+Each outer fold holds out one concentration. The trainer selects its epoch using log loss across three grouped inner folds, with a cap of 500 epochs and patience of 30. It then refits on the outer training rows for the selected number of epochs. The trainer writes per-epoch loss and accuracy, selected epochs, out-of-fold predictions, per-concentration accuracy, and a bundle containing all three fitted models to `aish_hmi/experiments/color_adam`. The training command writes to this experiment directory by default. The current HMI loads its baseline model from `aish_hmi/models`.
+
+Add `--compare-solvers` to train the same three variants with L-BFGS and compare equal, historical 75/25, and learned soft voting. For learned voting, each model contributes its class probability multiplied by its weight. The nonnegative weights sum to one and minimize log loss on the inner validation predictions. Each held-out concentration is scored with weights fitted without that concentration. The comparison directory contains the six fitted models and the per-fold and final weights.
+
+An HMI configuration can select the learned weights with `"color": {"mode": "weighted"}` when loading the comparison color artifact. With `"mode": "single"`, use `"member": "lbfgs_rgb"` to select RGB L-BFGS from the comparison artifact, or `"member": "rgb"` to select RGB Adam. Install the comparison color files alongside the production files for any other modalities in the chosen model directory.
+
 ## Fusion experiment
 
 The checked-in artifacts contain no fusion classifier. Train only once the paired measurements and the research target have been verified. Supply one CSV row per physical sample. Include `sample_id`, `independent_group`, `image_path` (a full camera frame relative to the CSV), `color_label`, `ethanol_reference` (measured/reference percentage), the 18 ordered intensity columns, and the separate research target label. For workbook intensity, also include `sensor_quality`. With Citroscan, spectral preprocessing comes from the exact production calibration directory and channel completeness provides the quality feature. Put samples that share a preparation or batch in the same independent group.
@@ -71,7 +85,7 @@ For example, substitute the verified column name for `RESEARCH_TARGET`.
 .venv-aish/bin/python -m aish_hmi.train fusion verified_pairs.csv \
   "$HOME/Documents/PLSR_Etanol" --sensor-schema citroscan \
   --target RESEARCH_TARGET --approach hybrid --classifier logistic \
-  --roi-size 250 --output models-review
+  --roi-size 150 --output models-review
 ```
 
 The script evaluates early, late and hybrid fusion with logistic regression, ANN, random forest, gradient boosting and stacking. The outer fold holds out an entire independent group. For late/hybrid models, training rows receive out-of-fold color probabilities and ethanol estimates generated without their group. Stacking builds its meta-model from another level of grouped held-out predictions. The script writes `fusion_comparison.csv` and exports the explicitly selected candidate. Changes to the candidate based on this comparison call for a separate final evaluation on untouched samples. Deploy the chosen fusion files alongside the color pair and the matching ethanol configuration when ready.

@@ -84,6 +84,7 @@ class Camera:
     """One worker owns the handle. A single snapshot replaces the previous frame."""
 
     PROPERTIES = {
+        "fourcc": cv2.CAP_PROP_FOURCC,
         "width": cv2.CAP_PROP_FRAME_WIDTH,
         "height": cv2.CAP_PROP_FRAME_HEIGHT,
         "auto_exposure": cv2.CAP_PROP_AUTO_EXPOSURE,
@@ -91,6 +92,8 @@ class Camera:
         "gain": cv2.CAP_PROP_GAIN,
         "auto_white_balance": cv2.CAP_PROP_AUTO_WB,
         "white_balance": cv2.CAP_PROP_WB_TEMPERATURE,
+        "auto_focus": cv2.CAP_PROP_AUTOFOCUS,
+        "focus": cv2.CAP_PROP_FOCUS,
     }
 
     def __init__(self, config, factory=cv2.VideoCapture):
@@ -116,6 +119,8 @@ class Camera:
     def _configure(self, handle):
         requested = {name: self.config[name] for name in self.PROPERTIES
                      if self.config.get(name) is not None}
+        if "fourcc" in requested:
+            requested["fourcc"] = cv2.VideoWriter_fourcc(*requested["fourcc"])
         write_ok = {name: bool(handle.set(self.PROPERTIES[name], value))
                     for name, value in requested.items()}
         settings = {}

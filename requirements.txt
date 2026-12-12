@@ -1,0 +1,5 @@
+# Dependencies for capture25.py
+opencv-python
+numpy
+pandas
+openpyxl

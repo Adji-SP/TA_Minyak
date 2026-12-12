@@ -106,10 +106,12 @@ class IntegrationTest(unittest.TestCase):
         touch(400, 151)
         ui.update_camera()
         self.assertTrue(ui.canvas.find_withtag("preview"))
+        self.assertEqual((ui.photo.width(), ui.photo.height()), (222, 222))
         touch(95, 423)  # Capture icon in the supplied WARNA artwork
         wait_for(lambda: ui.sample is not None, root.update)
         sample_id = ui.sample.sample_id
         self.assertEqual(ui.sample.roi, (195, 115, 445, 365))
+        np.testing.assert_array_equal(ui.captured_roi(), frame()[115:365, 195:445])
         self.assertGreater(ui.sample.color["selected"]["probability"], 0)
         stored_frame = cv2.imread(str(self.path / ui.sample.image))
         self.assertTrue(np.array_equal(stored_frame, frame()))
@@ -123,6 +125,7 @@ class IntegrationTest(unittest.TestCase):
         touch(52, 42)
         touch(455, 310)
         self.assertEqual(ui.page, "multimodal")
+        self.assertEqual((ui.photo.width(), ui.photo.height()), (223, 223))
         self.assertIn("Fixture", ui.update_hasil_multimodal())
         touch(80, 424)
         wait_for(lambda: ui.pending is None, root.update)
@@ -186,6 +189,13 @@ class IntegrationTest(unittest.TestCase):
         for label, score in ensemble["selected"]["probabilities"].items():
             expected = sum(w * ensemble["members"][key]["probabilities"][label]
                            for key, w in self.config["color"]["weights"].items())
+            self.assertAlmostEqual(expected, score)
+        self.config["color"].update(mode="weighted")
+        self.models.artifacts["color"].manifest["ensemble_weights"] = {"rgb": 0.2, "lab": 0.8}
+        weighted = self.models.color(features)
+        for label, score in weighted["selected"]["probabilities"].items():
+            expected = (0.2 * baseline["members"]["rgb"]["probabilities"][label]
+                        + 0.8 * baseline["members"]["lab"]["probabilities"][label])
             self.assertAlmostEqual(expected, score)
 
     def test_persistent_counter_concurrent_writes_and_legacy_csv(self):

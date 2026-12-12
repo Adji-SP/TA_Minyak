@@ -53,7 +53,9 @@ def create_data_folder():
 
 def setup_camera():
 
-    cam = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+    is_windows = os.name == "nt"
+    backend = cv2.CAP_DSHOW if is_windows else cv2.CAP_V4L2
+    cam = cv2.VideoCapture(camera_index, backend)
 
     if not cam.isOpened():
         raise RuntimeError(
@@ -70,9 +72,11 @@ def setup_camera():
     cam.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
     cam.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
 
-    # Exposure manual
-    cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
-    cam.set(cv2.CAP_PROP_EXPOSURE, -6)
+    # DirectShow and V4L2 use different exposure scales. Keep the camera's
+    # current V4L2 exposure settings.
+    if is_windows:
+        cam.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)
+        cam.set(cv2.CAP_PROP_EXPOSURE, -6)
 
     # Gain
     cam.set(cv2.CAP_PROP_GAIN, 15)
@@ -99,7 +103,7 @@ def setup_camera():
     print("KAMERA BERHASIL DIAKTIFKAN")
     print("===================================")
     print(f"Camera Index : {camera_index}")
-    print("Backend      : DirectShow")
+    print(f"Backend      : {cam.getBackendName()}")
     print(f"Resolusi     : {width} x {height}")
 
     return cam

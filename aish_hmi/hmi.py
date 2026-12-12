@@ -52,11 +52,14 @@ def load_config(path):
         raise ValueError("camera.index must be a non-negative camera index")
     if camera["backend"] not in ("ANY", "V4L2", "DSHOW", "MSMF"):
         raise ValueError("camera.backend must be ANY, V4L2, DSHOW or MSMF")
-    for key in ("auto_exposure", "exposure", "gain", "auto_white_balance", "white_balance"):
+    fourcc = camera["fourcc"]
+    if fourcc is not None and (not isinstance(fourcc, str) or len(fourcc) != 4 or not fourcc.isascii()):
+        raise ValueError("camera.fourcc must be a four-character ASCII code")
+    for key in ("auto_exposure", "exposure", "gain", "auto_white_balance", "white_balance", "auto_focus", "focus"):
         if camera[key] is not None and (type(camera[key]) not in (int, float) or not math.isfinite(camera[key])):
             raise ValueError(f"camera.{key} must be a finite driver value")
-    if defaults["color"]["mode"] not in ("single", "ensemble"):
-        raise ValueError("color.mode must be single or ensemble")
+    if defaults["color"]["mode"] not in ("single", "ensemble", "weighted"):
+        raise ValueError("color.mode must be single, ensemble or weighted")
     for value in defaults["sensor"].values():
         if not math.isfinite(value) or value <= 0:
             raise ValueError("Sensor timing must be positive and finite")
@@ -172,41 +175,49 @@ class HMI:
         if self.message and self.page in ("warna", "etanol", "multimodal"):
             self.text(400, 468, self.message, 9, width=766, fill="#203617", tags="status")
 
-    def preview(self, frame, box, caption, coords=None):
+    def preview(self, roi, box, caption):
         x, y, width, height = box
         self.canvas.delete("preview")
-        if frame is None:
+        if roi is None:
             self.text(x + width // 2, y + height // 2, caption, 13, fill=GREEN, tags="preview")
             return
-        rgb = cv2.cvtColor(cv2.resize(frame, (width, height), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        available_height = height - 20
+        h, w = roi.shape[:2]
+        scale = min(width / w, available_height / h)
+        image_width, image_height = max(1, round(w * scale)), max(1, round(h * scale))
+        interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+        pixels = cv2.resize(roi, (image_width, image_height), interpolation=interpolation)
+        rgb = cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
-        self.canvas.create_image(x, y, anchor="nw", image=self.photo, tags="preview")
-        if coords:
-            x1, y1, x2, y2 = coords
-            h, w = frame.shape[:2]
-            self.canvas.create_rectangle(x + x1 * width / w, y + y1 * height / h,
-                                         x + x2 * width / w, y + y2 * height / h,
-                                         outline="#ff3a37", width=2, tags="preview")
+        self.canvas.create_rectangle(x, y, x + width, y + available_height, fill="#252a24",
+                                     outline="", tags="preview")
+        self.canvas.create_image(x + (width - image_width) // 2, y + (available_height - image_height) // 2,
+                                 anchor="nw", image=self.photo, tags="preview")
         self.canvas.create_rectangle(x, y + height - 20, x + width, y + height, fill=GREEN, tags="preview")
         self.text(x + width // 2, y + height - 10, caption, 9, fill="white", tags="preview")
 
     def update_camera(self):
-        snapshot = self.camera.snapshot()
-        frame, coords = None, None
         if self.freeze_preview and self.sample_image is not None:
-            frame = self.sample_image
-            coords = self.sample.roi
-            caption = f"Foto pengukuran · {self.sample.sample_id}"
-        elif snapshot is not None:
-            frame = snapshot.frame
-            _, coords = get_center_roi(frame, self.config["camera"]["roi_size"])
-            caption = "Kamera langsung"
+            roi = self.captured_roi()
+            caption = f"ROI pengukuran · {self.sample.sample_id}"
+            key = ("capture", self.sample.sample_id)
         else:
-            caption = "Mencari kamera…"
-        key = (snapshot.monotonic if snapshot and frame is snapshot.frame else None, caption)
+            snapshot = self.camera.snapshot()
+            if snapshot:
+                roi, _ = get_center_roi(snapshot.frame, self.config["camera"]["roi_size"])
+                caption = "ROI kamera langsung"
+                key = ("live", snapshot.monotonic)
+            else:
+                roi, caption, key = None, "Mencari kamera…", ("waiting",)
         if key != self.last_preview:
-            self.preview(frame, (33, 147, 331, 242), caption, coords)
+            self.preview(roi, (33, 147, 331, 242), caption)
             self.last_preview = key
+
+    def captured_roi(self):
+        if self.sample_image is None:
+            return None
+        x1, y1, x2, y2 = self.sample.roi
+        return self.sample_image[y1:y2, x1:x2]
 
     def capture_warna(self):
         if self.pending:
@@ -268,7 +279,9 @@ class HMI:
         self.canvas.delete(tag)
         artifact = self.models.artifacts.get("color")
         color = self.config["color"]
-        key = "rgb" if color["mode"] == "single" else None
+        key = color["member"] if color["mode"] == "single" else None
+        if color["mode"] == "weighted":
+            key = "ensemble_learned"
         if color["mode"] == "ensemble" and color["weights"] == {"rgb": .75, "lab": .25}:
             key = "ensemble_75_25"
         metrics = artifact.metrics.get(key, {}) if artifact else {}
@@ -336,8 +349,8 @@ class HMI:
         return sample.fusion_error or "Menunggu model multimodal"
 
     def tampilkan_preview_multimodal(self):
-        caption = f"Foto pengukuran · {self.sample.sample_id}" if self.sample else "Belum ada sampel"
-        self.preview(self.sample_image, (33, 150, 331, 243), caption)
+        caption = f"ROI pengukuran · {self.sample.sample_id}" if self.sample else "Belum ada sampel"
+        self.preview(self.captured_roi(), (33, 150, 331, 243), caption)
 
     def tampilkan_data_multimodal(self):
         tag = "multimodal_data"

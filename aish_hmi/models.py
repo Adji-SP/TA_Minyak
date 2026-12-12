@@ -185,10 +185,14 @@ class Models:
             for name, estimator in artifact.payload.items()
         }
         result = {"model_version": artifact.version, "members": members, "ensemble": None}
-        if self.color_config["mode"] == "single":
-            return {**result, "selected": members["rgb"], "mode": "single"}
-        weights = self.color_config["weights"]
-        if set(weights) != set(members):
+        mode = self.color_config["mode"]
+        if mode == "single":
+            member = self.color_config.get("member", "rgb")
+            if member not in members:
+                raise MeasurementError(f"Model warna tidak tersedia: {member}")
+            return {**result, "selected": members[member], "mode": mode, "member": member}
+        weights = artifact.manifest.get("ensemble_weights") if mode == "weighted" else self.color_config["weights"]
+        if not weights or set(weights) - set(members):
             raise MeasurementError("Bobot ensemble tidak cocok dengan model warna")
         weight_values = vector(weights, tuple(weights))
         if (weight_values < 0).any() or not np.isfinite(weight_values.sum()) or weight_values.sum() <= 0:
@@ -201,7 +205,7 @@ class Models:
                              for name, w in weights.items()))
             for label in sorted(classes)
         })
-        return {**result, "selected": ensemble, "ensemble": ensemble, "mode": "ensemble", "weights": weights}
+        return {**result, "selected": ensemble, "ensemble": ensemble, "mode": mode, "weights": weights}
 
     def ethanol(self, reading):
         return estimated_ethanol(self.require("ethanol", "etanol"), reading)
