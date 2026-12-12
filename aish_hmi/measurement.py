@@ -23,8 +23,10 @@ class MeasurementEngine:
                                      sample.color, sample.ethanol, self.criteria, max_age_seconds=self.max_age,
                                      error=sample.color_error or sample.ethanol_error or None, mismatch=mismatch)
 
-    def capture(self, snapshot):
+    def capture(self, snapshot, *, run_id=None, run_sequence=None, export=True):
         sample = self.store.start(snapshot)
+        sample.run_id = run_id
+        sample.run_sequence = run_sequence
         self.store.preserve_frame(sample, snapshot.frame)
         roi, sample.roi = get_center_roi(snapshot.frame, self.config["camera"]["roi_size"])
         sample.image_quality = image_quality(roi, self.config["quality"])
@@ -47,10 +49,10 @@ class MeasurementEngine:
         else:
             sample.color_error = "; ".join(sample.image_quality["issues"])
         self.update_quality(sample)
-        self.store.save(sample)
+        self.store.save(sample, export=export)
         return sample
 
-    def measure_ethanol(self, sample):
+    def measure_ethanol(self, sample, *, export=True):
         updated = replace(sample, reading=None, ethanol=None, fusion=None, ethanol_error="", fusion_error="")
         mismatch = False
         identity = {"sample_id": sample.sample_id, "measurement_cycle": sample.measurement_cycle}
@@ -74,7 +76,7 @@ class MeasurementEngine:
             updated.ethanol = {**identity, "ethanol_percentage": None, "timestamp": utcnow().isoformat(),
                                "valid": False, "error": str(exc)}
         self.update_quality(updated, mismatch=mismatch)
-        self.store.save(updated, multimodal=bool(updated.color and updated.ethanol["valid"]))
+        self.store.save(updated, multimodal=bool(updated.color and updated.ethanol["valid"]), export=export)
         return updated
 
     def reset_ethanol(self, sample):

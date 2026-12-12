@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import partial
 import json
 import logging
 import math
@@ -11,6 +12,7 @@ from queue import Empty, SimpleQueue
 import signal
 import threading
 import tkinter as tk
+import webbrowser
 
 import cv2
 from PIL import Image, ImageTk
@@ -21,6 +23,7 @@ from .acquisition_form import AcquisitionForm
 from .citroscan import CitroscanAdapter
 from .color_space import REFERENCE_LAB, RGB
 from .measurement import MeasurementEngine
+from .measurement_run import RunSettings, run_measurements
 from .models import MeasurementError, Models
 from .samples import JsonSensorAdapter, SampleStore
 from .vision import Camera, LAB, get_center_roi
@@ -115,6 +118,10 @@ class HMI:
         self.acquisition_form = None
         self.acquisition_stop = None
         self.acquisition_progress = SimpleQueue()
+        self.run_window = None
+        self.run_stop = None
+        self.run_progress = SimpleQueue()
+        self.run_report_path = None
         root.title("HMI Minyak Atsiri")
         root.geometry(f"{WIDTH}x{HEIGHT}")
         root.resizable(False, False)
@@ -134,11 +141,15 @@ class HMI:
         self.stop.set()
         if self.acquisition_stop:
             self.acquisition_stop.set()
+        if self.run_stop:
+            self.run_stop.set()
         self.camera.close()
         if self.engine.citroscan is not None:
             self.engine.citroscan.close()
         self.executor.shutdown(wait=False, cancel_futures=True)
+        self.photo = self.background = None
         self.root.destroy()
+        self.acquisition_form = None
 
     def text(self, x, y, value, size=11, **options):
         self.canvas.create_text(x, y, text=value, font=("Arial", size, "bold"), **options)
@@ -163,7 +174,10 @@ class HMI:
             self.text(400, 230, "Foto profil pengembang belum tersedia", 16, fill=GREEN)
         if page == "warna":
             self.open_camera()
-        elif page == "menu":
+        if page in ("warna", "multimodal"):
+            self.canvas.create_rectangle(141, 21, 212, 63, fill=GREEN, outline="")
+            self.text(176, 42, "MODE\nOTOMATIS", 8, fill="white", justify="center")
+        if page == "menu":
             self.canvas.create_rectangle(674, 288, 786, 363, fill=GREEN, outline="")
             self.text(730, 326, "AKUISISI\nDATA", 11, justify="center", fill="white")
         self.render()
@@ -177,6 +191,12 @@ class HMI:
         self.camera.start()
 
     def tick(self):
+        task_ready = self.pending and self.pending[0].done()
+        while True:
+            try:
+                self.show_run_progress(*self.run_progress.get_nowait())
+            except Empty:
+                break
         while True:
             try:
                 completed, message = self.acquisition_progress.get_nowait()
@@ -184,7 +204,7 @@ class HMI:
                 break
             self.message = f"{message} · {completed} tersimpan"
             self.render()
-        if self.pending and self.pending[0].done():
+        if task_ready:
             task, done, _ = self.pending
             self.pending = None
             try:
@@ -194,6 +214,8 @@ class HMI:
                 self.message = str(exc)
                 if self.acquisition_stop is not None:
                     self.finish_acquisition()
+                if self.run_stop is not None:
+                    self.finish_measurement_run(str(exc))
             self.render()
         if self.page == "warna":
             self.update_camera()
@@ -340,6 +362,135 @@ class HMI:
         self.acquisition_stop = None
         if self.acquisition_form:
             self.acquisition_form.busy(False)
+
+    def show_run_controls(self):
+        if self.pending:
+            return
+        multimodal = self.page == "multimodal"
+        window = self.run_window = tk.Toplevel(self.root)
+        window.title("Pengukuran Otomatis")
+        window.transient(self.root)
+        window.configure(background="#e5ece1", padx=18, pady=15)
+        window.resizable(False, False)
+        window.columnconfigure((0, 1), weight=1)
+        window.protocol("WM_DELETE_WINDOW", self.close_run_controls)
+        window.bind("<Escape>", lambda event: self.close_run_controls())
+        mode = "Multimodal" if multimodal else "Warna"
+        tk.Label(window, text=f"Pengukuran Otomatis · {mode}", bg=GREEN, fg="white",
+                 font=("Arial", 14, "bold"), pady=8).grid(row=0, columnspan=2, sticky="ew", pady=(0, 8))
+        entries = []
+        for row, (label, default) in enumerate((("Jumlah siklus (0 = terus-menerus)", "25"),
+                                                 ("Jeda awal (detik)", "0"),
+                                                 ("Interval antar siklus (detik)", "30")), 1):
+            tk.Label(window, text=label, bg="#e5ece1", fg=GREEN).grid(row=row, column=0, sticky="w", pady=4)
+            entry = tk.Entry(window, width=10, justify="center")
+            entry.insert(0, default)
+            entry.grid(row=row, column=1, sticky="ew", padx=(12, 0), ipady=3)
+            entries.append(entry)
+        self.run_entries = entries
+        self.run_status = tk.Label(window, bg="#e5ece1", fg=GREEN, width=50, wraplength=360)
+        self.run_status.grid(row=4, columnspan=2, pady=(5, 0))
+        self.run_result = tk.Label(window, bg="#e5ece1", fg=GREEN, width=50, wraplength=360)
+        self.run_result.grid(row=5, columnspan=2, pady=(5, 0))
+        self.run_start_button = tk.Button(window, text="Mulai", bg=GREEN, fg="white", pady=5,
+                                          command=lambda: self.start_measurement_run(multimodal))
+        self.run_start_button.grid(row=6, column=0, sticky="ew", padx=(0, 4), pady=(8, 0))
+        self.run_stop_button = tk.Button(window, text="Hentikan", state="disabled", pady=5,
+                                         command=self.stop_measurement_run)
+        self.run_stop_button.grid(row=6, column=1, sticky="ew", padx=(4, 0), pady=(8, 0))
+        self.run_report_button = tk.Button(window, text="Buka laporan", state="disabled", pady=5,
+                                           command=self.open_run_report)
+        self.run_report_button.grid(row=7, columnspan=2, sticky="ew", pady=(5, 0))
+        self.run_report_path = None
+        window.update_idletasks()
+        window.geometry(f"+{self.root.winfo_rootx() + (WIDTH - window.winfo_reqwidth()) // 2}"
+                        f"+{self.root.winfo_rooty() + (HEIGHT - window.winfo_reqheight()) // 2}")
+        window.grab_set()
+        entries[0].focus_set()
+
+    def start_measurement_run(self, multimodal):
+        if self.pending:
+            return
+        try:
+            count, delay, interval = (entry.get() for entry in self.run_entries)
+            count, delay, interval = int(count), float(delay), float(interval)
+        except ValueError:
+            self.run_status.configure(text="Masukkan jumlah, jeda, dan interval yang valid")
+            return
+        try:
+            settings = RunSettings(multimodal, count, delay, interval)
+        except ValueError as exc:
+            self.run_status.configure(text=str(exc))
+            return
+        self.open_camera()
+        self.run_stop = stop = threading.Event()
+        self.run_report_path = None
+        self.run_report_button.configure(state="disabled")
+        self.run_status.configure(text="Menunggu pengukuran pertama…")
+        self.run_result.configure(text="")
+        for control in (*self.run_entries, self.run_start_button):
+            control.configure(state="disabled")
+        self.run_stop_button.configure(state="normal")
+
+        def completed(result):
+            folder, summary = result
+            label = {"complete": "Selesai", "cancelled": "Dihentikan", "error": "Run gagal"}[summary["status"]]
+            if summary.get("report"):
+                self.run_report_path = folder / summary["report"]
+                self.run_report_button.configure(state="normal")
+            issue = summary.get("error") or summary.get("report_error")
+            if issue:
+                self.run_result.configure(text=issue)
+            self.finish_measurement_run(f"{label} · {summary['saved']}/{summary['attempted']} tersimpan · {folder.name}")
+
+        action = partial(run_measurements, self.engine, self.camera, settings, stop, self.run_progress.put)
+        self.submit(action, completed, "Pengukuran otomatis…")
+
+    def show_run_progress(self, attempted, saved, sample, snapshot, result):
+        if sample:
+            self.sample, self.sample_image = sample, snapshot.frame
+            self.freeze_preview, self.hide_fusion = True, False
+            self.last_preview = None
+        details = [result.get("sample_id"), result.get("color_label")]
+        if result.get("ethanol_percent") is not None:
+            details.append(f"Etanol {result['ethanol_percent']:.2f}%")
+        qc = result.get("qc_decision") or result.get("qc_status")
+        if qc:
+            details.append(QC_DISPLAY[qc][0])
+        details.append(result.get("error"))
+        self.run_result.configure(text=" · ".join(part for part in details if part))
+        if not self.run_stop.is_set():
+            self.run_status.configure(text=f"{saved}/{attempted} siklus tersimpan")
+        self.render()
+
+    def stop_measurement_run(self):
+        self.run_stop.set()
+        self.run_stop_button.configure(state="disabled")
+        self.run_status.configure(text="Menghentikan setelah pengukuran berjalan…")
+
+    def finish_measurement_run(self, message):
+        self.run_stop = None
+        self.message = message
+        self.run_status.configure(text=message)
+        for control in (*self.run_entries, self.run_start_button):
+            control.configure(state="normal")
+        self.run_stop_button.configure(state="disabled")
+
+    def close_run_controls(self):
+        if self.run_stop is not None:
+            self.stop_measurement_run()
+        else:
+            self.run_window.destroy()
+            self.run_window = None
+
+    def open_run_report(self):
+        path = self.run_report_path.resolve()
+        try:
+            if path.is_file() and webbrowser.open_new_tab(path.as_uri()):
+                return
+        except (OSError, webbrowser.Error):
+            LOG.exception("Could not open run report")
+        self.run_result.configure(text=f"Buka di browser · {path}")
 
     def capture_warna(self):
         if self.pending:
@@ -559,6 +710,9 @@ class HMI:
             return
         if self.page == "menu" and 674 <= x <= 786 and 288 <= y <= 363:
             self.show("acquisition")
+            return
+        if self.page in ("warna", "multimodal") and 141 <= x <= 212 and 21 <= y <= 63:
+            self.show_run_controls()
             return
         if self.page == "warna" and 390 <= x <= 768 and 235 <= y <= 275:
             self.show_diagnostics()

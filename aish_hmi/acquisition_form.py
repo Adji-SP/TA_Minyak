@@ -93,6 +93,7 @@ class AcquisitionForm(tk.Canvas):
         self.start.destroy()
         self.stop.destroy()
         super().destroy()
+        self.fields.clear()
 
     def settings(self):
         values = {name: variable.get().strip() for name, variable in self.fields.items()}

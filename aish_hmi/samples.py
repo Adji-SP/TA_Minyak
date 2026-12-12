@@ -76,6 +76,8 @@ class SampleSession:
     color_error: str = ""
     ethanol_error: str = ""
     fusion_error: str = ""
+    run_id: str | None = None
+    run_sequence: int | None = None
 
     @property
     def validity(self):
@@ -161,7 +163,7 @@ class SampleStore:
             raise OSError("Gambar sampel tidak dapat dikodekan")
         atomic_write(self.root / session.image, png.tobytes())
 
-    def save(self, session, multimodal=False):
+    def save(self, session, multimodal=False, *, export=True):
         record = {**asdict(session), "validity": session.validity}
         payload = json_bytes(record)
         number = int(session.sample_id[1:])
@@ -174,7 +176,14 @@ class SampleStore:
             for kind in (("warna", "multimodal") if multimodal else ("warna",)):
                 current = self._rows(db, kind, number).fetchone()[0]
                 self._project_metadata(current, kind)
-                self._export(db, kind)
+                if export:
+                    self._export(db, kind)
+
+    def export_results(self, *, multimodal):
+        with self.connect() as db:
+            self._export(db, "warna")
+            if multimodal:
+                self._export(db, "multimodal")
 
     @staticmethod
     def _rows(db, kind, number=None):

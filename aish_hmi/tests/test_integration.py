@@ -196,6 +196,68 @@ class IntegrationTest(unittest.TestCase):
         self.assertIsNone(ui.sample)
         self.assertEqual(list((self.path / "data" / "samples").glob("*.json")), [])
 
+    def test_automatic_runs_save_distinct_pairs_and_stop_during_interval(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        camera = SimpleNamespace(start=lambda: None, snapshot=snapshot, close=lambda: None)
+        ui = HMI(root, self.config, self.models, camera, self.engine, self.stop)
+        self.addCleanup(ui.executor.shutdown, wait=True, cancel_futures=True)
+        self.addCleanup(ui.close)
+
+        def start_run(page, count, interval):
+            ui.show(page)
+            ui.handle_click(SimpleNamespace(x=176, y=42))
+            for entry, value in zip(ui.run_entries, (count, 0, interval)):
+                entry.delete(0, tk.END)
+                entry.insert(0, str(value))
+            ui.run_start_button.invoke()
+            self.assertIsNotNone(ui.run_stop)
+
+        start_run("multimodal", 2, 0)
+        first = self.send_response("S001")
+        second = self.send_response("S002")
+        self.assertNotEqual(first["measurement_cycle"], second["measurement_cycle"])
+        wait_for(lambda: ui.run_stop is None, root.update)
+        self.assertEqual(ui.sample.sample_id, "S002")
+        self.assertEqual(ui.update_hasil_multimodal()[0], "LAYAK")
+        paired_run, = (self.path / "measurement-runs").iterdir()
+        with (paired_run / "results.csv").open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual([row["sample_id"] for row in rows], ["S001", "S002"])
+        self.assertEqual([row["measurement_cycle"] for row in rows],
+                         [first["measurement_cycle"], second["measurement_cycle"]])
+        self.assertTrue(all(row["qc_decision"] == "LAYAK" and row["sensor_at"] for row in rows))
+        self.assertTrue(all((self.path / row["image"]).is_file() for row in rows))
+        self.assertTrue((self.path / "data" / "hasil_multimodal.csv").is_file())
+        report = paired_run / "laporan.html"
+        self.assertEqual(ui.run_report_path, report)
+        self.assertEqual(ui.run_report_button["state"], "normal")
+        html = report.read_text(encoding="utf-8")
+        self.assertIn("100.0% dari 2 keputusan", html)
+        self.assertEqual(html.count("data:image/jpeg;base64,"), 2)
+        for text in ("Siklus 2 · S002", "Intensitas tercatat", "Masukan PLSR", "Bobot aktual", "fixture"):
+            self.assertIn(text, html)
+        snapshot_path = paired_run / "observations.jsonl"
+        snapshots = [json.loads(line) for line in snapshot_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(tuple(snapshots[0]["sample"]["reading"]["features"].values()), SPECTRUM)
+        ui.close_run_controls()
+
+        start_run("warna", 0, 30)
+        wait_for(lambda: ui.sample.sample_id == "S003", root.update)
+        ui.run_stop_button.invoke()
+        wait_for(lambda: ui.run_stop is None, root.update)
+        color_run = self.path / "measurement-runs" / ui.sample.run_id
+        metadata = json.loads((color_run / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual((metadata["status"], metadata["saved"]), ("cancelled", 1))
+        self.assertEqual(metadata["report"], "laporan.html")
+        with (color_run / "results.csv").open(encoding="utf-8", newline="") as stream:
+            color, = csv.DictReader(stream)
+        self.assertEqual(color["status"], "COMPLETE")
+        self.assertTrue(color["color_label"])
+        self.assertEqual((color["sensor_at"], color["qc_decision"]), ("", ""))
+
     def test_missing_models_and_invalid_image_keep_capture(self):
         self.models.artifacts.clear()
         good = self.engine.capture(snapshot())

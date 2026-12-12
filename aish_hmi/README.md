@@ -43,6 +43,16 @@ Each batch creates a new folder under `~/.local/share/aish-hmi/acquisition/` or 
 
 Position the same physical sample for the camera and spectrometer before tapping Capture in WARNA. Capture begins one cycle, saves the full camera frame, runs color inference, and starts ethanol measurement in the background. Open MULTIMODAL to see the measured crop, sample ID, color and ethanol status, and QC decision. A failed ethanol acquisition can be retried from ETANOL while the same physical sample is still in position. Tap **Detail** on WARNA or press **F2** for classifier scores, ensemble weights, model versions and connection information.
 
+### Timed runs
+
+Tap **MODE OTOMATIS** on **WARNA** for repeated color predictions or on **MULTIMODAL** for repeated color, ethanol, and QC measurements. Set the cycle count, initial delay, and waiting time after each cycle. A count of `0` continues until you tap **Hentikan**. The current measurement can finish before the run stops. The camera and sensor measure one sample per cycle. Keep the sample in position for the whole cycle, or swap it during the interval before the next cycle starts.
+
+Each run writes `measurement-runs/<run-id>/results.csv` and `metadata.json` under the HMI state directory. Each cycle takes a fresh frame. The run CSV updates as cycles finish and includes the sample IDs, model outputs, timestamps, and any incomplete measurements. Each captured frame and its measurement metadata are saved under `captures/` and `data/samples/`. The standard `hasil_*.csv` exports refresh when the run ends. Final QC decisions require a configured acceptance policy and valid paired readings.
+
+When the run ends, tap **Buka laporan** to open its `laporan.html`. This standalone file contains the run settings, QC counts, ethanol and ANN score trends, descriptive statistics, and every recorded cycle. Expand a cycle for the ROI thumbnail, RGB and CIELAB values, ANN member probabilities and ensemble weights, sensor channels and PLSR inputs, model versions, and the full recorded metadata. The original PNGs and machine-readable files remain in the state directory. Pass rate uses cycles with a QC decision as its denominator. Report statistics describe the run. Accuracy and ethanol prediction error require independent references.
+
+For a previous or interrupted run, use `.venv-aish/bin/python -m aish_hmi.run_report /path/to/measurement-runs/<run-id>` to rebuild the report from the saved records. Runs with `observations.jsonl` preserve the original measurement values if a sample is later remeasured in the HMI.
+
 Copy `aish_hmi/config.pi.json` to a local configuration file and add a `qc` object with these fields. Run `bash launch_hmi.sh --config /path/to/local-pi.json`.
 
 | Field | Required value |
