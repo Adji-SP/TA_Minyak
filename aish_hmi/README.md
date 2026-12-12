@@ -31,6 +31,14 @@ With `--config` omitted, the workstation HMI uses the packaged workbook model wi
 
 Send a reading only when the sample identified in the request is in the sensor. The adapter checks identity, freshness, units, version and feature validity. On a new capture, the HMI assigns a fresh sample ID. It never transfers the previous sample’s ethanol or fusion result to the new sample.
 
+## Raw data acquisition
+
+Open **AKUISISI DATA** from MENU and select camera, AS7265x, or both. Set the sample label, number of repetitions, initial delay, interval between completed repetitions, and center ROI width and height. For the AS7265x, adjust gain, integration cycles, and LED stabilization time. The default batch has 25 repetitions and a one-second interval. The sensor starts at 64× gain, 49 integration cycles, and three seconds of stabilization. The gain and cycle controls use the sensor's supported values. [SparkFun AS7265x Python reference](https://docs.sparkfun.com/qwiic_as7265x_py/classqwiic__as7265x_1_1_qwiic_a_s7265x.html)
+
+Each batch creates a new folder under `~/.local/share/aish-hmi/acquisition/` or the acquisition subfolder of your selected state directory. It contains lossless full frames in `frames/`, the exact crops in `roi/`, the readings and timestamps in `samples.csv`, and the batch settings and optional sample label in `metadata.json`. In sensor mode the CSV stores the 18 factory-calibrated intensities directly from the device. The acquisition path skips color features, absorbance, ANN inference, PLSR, and QC. The sensor bridge verifies the raw gain and integration settings and restores its previous settings before it handles another production reading.
+
+**Hentikan** preserves completed repetitions. An in-progress sensor reading can finish before the batch stops. For comparable experiments, record a blank and reference sample at the same settings, keep illumination and sample placement fixed, and change one sensor setting at a time.
+
 ## Quality control
 
 Position the same physical sample for the camera and spectrometer before tapping Capture in WARNA. Capture begins one cycle, saves the full camera frame, runs color inference, and starts ethanol measurement in the background. Open MULTIMODAL to see the measured crop, sample ID, color and ethanol status, and QC decision. A failed ethanol acquisition can be retried from ETANOL while the same physical sample is still in position. Tap **Detail** on WARNA or press **F2** for classifier scores, ensemble weights, model versions and connection information.

@@ -7,6 +7,7 @@ import logging
 import math
 import os
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import signal
 import threading
 import tkinter as tk
@@ -15,10 +16,12 @@ import cv2
 from PIL import Image, ImageTk
 from threadpoolctl import threadpool_limits
 
+from .acquisition import AcquisitionRunner, crop_rectangle
+from .acquisition_form import AcquisitionForm
 from .citroscan import CitroscanAdapter
 from .color_space import REFERENCE_LAB, RGB
 from .measurement import MeasurementEngine
-from .models import Models
+from .models import MeasurementError, Models
 from .samples import JsonSensorAdapter, SampleStore
 from .vision import Camera, LAB, get_center_roi
 
@@ -109,6 +112,9 @@ class HMI:
         self.last_preview = None
         self.photo = None
         self.background = None
+        self.acquisition_form = None
+        self.acquisition_stop = None
+        self.acquisition_progress = SimpleQueue()
         root.title("HMI Minyak Atsiri")
         root.geometry(f"{WIDTH}x{HEIGHT}")
         root.resizable(False, False)
@@ -126,6 +132,8 @@ class HMI:
     def close(self):
         self.root.after_cancel(self.timer)
         self.stop.set()
+        if self.acquisition_stop:
+            self.acquisition_stop.set()
         self.camera.close()
         if self.engine.citroscan is not None:
             self.engine.citroscan.close()
@@ -136,15 +144,18 @@ class HMI:
         self.canvas.create_text(x, y, text=value, font=("Arial", size, "bold"), **options)
 
     def show(self, page):
+        if self.acquisition_form:
+            self.acquisition_form.destroy()
+            self.acquisition_form = None
         self.page = page
         self.canvas.delete("all")
         self.last_preview = None
         name = "PENGEMBANG" if page == "profile" else page.upper()
         path = ASSETS / f"{name}.png"
-        if path.exists():
-            with Image.open(path) as image:
-                self.background = ImageTk.PhotoImage(image.convert("RGB").resize((WIDTH, HEIGHT)))
-            self.canvas.create_image(0, 0, image=self.background, anchor="nw")
+        if page == "acquisition":
+            self.show_acquisition()
+        elif path.exists():
+            self.show_background(path)
         else:
             self.canvas.create_rectangle(0, 0, WIDTH, HEIGHT, fill="#e3eadf", outline="")
             self.canvas.create_rectangle(16, 24, 129, 60, fill=GREEN, outline="")
@@ -152,12 +163,27 @@ class HMI:
             self.text(400, 230, "Foto profil pengembang belum tersedia", 16, fill=GREEN)
         if page == "warna":
             self.open_camera()
+        elif page == "menu":
+            self.canvas.create_rectangle(674, 288, 786, 363, fill=GREEN, outline="")
+            self.text(730, 326, "AKUISISI\nDATA", 11, justify="center", fill="white")
         self.render()
+
+    def show_background(self, path):
+        with Image.open(path) as image:
+            self.background = ImageTk.PhotoImage(image.convert("RGB").resize((WIDTH, HEIGHT)))
+        self.canvas.create_image(0, 0, image=self.background, anchor="nw")
 
     def open_camera(self):
         self.camera.start()
 
     def tick(self):
+        while True:
+            try:
+                completed, message = self.acquisition_progress.get_nowait()
+            except Empty:
+                break
+            self.message = f"{message} · {completed} tersimpan"
+            self.render()
         if self.pending and self.pending[0].done():
             task, done, _ = self.pending
             self.pending = None
@@ -166,9 +192,13 @@ class HMI:
             except Exception as exc:
                 LOG.exception("Measurement action failed")
                 self.message = str(exc)
+                if self.acquisition_stop is not None:
+                    self.finish_acquisition()
             self.render()
         if self.page == "warna":
             self.update_camera()
+        elif self.page == "acquisition":
+            self.update_acquisition_preview()
         self.timer = self.root.after(50, self.tick)
 
     def submit(self, action, done, message, *, measuring=False):
@@ -188,7 +218,7 @@ class HMI:
             self.tampilkan_preview_multimodal()
             self.tampilkan_data_multimodal()
         self.canvas.delete("status")
-        if self.message and self.page in ("warna", "etanol", "multimodal"):
+        if self.message and self.page in ("warna", "etanol", "multimodal", "acquisition"):
             self.text(400, 468, self.message, 9, width=766, fill="#203617", tags="status")
 
     def preview(self, roi, box, caption, *, live=False):
@@ -239,6 +269,77 @@ class HMI:
             return None
         x1, y1, x2, y2 = self.sample.roi
         return self.sample_image[y1:y2, x1:x2]
+
+    def show_acquisition(self):
+        self.show_background(ASSETS / "WARNA.png")
+        self.canvas.create_rectangle(183, 6, 617, 77, fill="#e5ece1", outline="")
+        self.text(400, 42, "AKUISISI DATA", 20, fill=GREEN)
+        self.canvas.create_rectangle(32, 114, 365, 146, fill="#496a36", outline="")
+        self.text(198, 130, "Preview ROI", 14, fill="white")
+        self.canvas.create_rectangle(42, 401, 357, 446, fill="#496a36", outline="")
+        self.acquisition_form = AcquisitionForm(
+            self.canvas, self.config["camera"]["roi_size"], self.engine.citroscan is not None,
+            self.start_acquisition, self.stop_acquisition,
+        )
+        self.canvas.create_window(372, 114, window=self.acquisition_form, anchor="nw")
+        self.message = ""
+        self.open_camera()
+
+    def update_acquisition_preview(self):
+        snapshot = self.camera.snapshot()
+        dimensions = self.acquisition_form.preview_size(self.config["camera"]["roi_size"])
+        key = (snapshot.monotonic if snapshot else None, dimensions)
+        if key == self.last_preview:
+            return
+        roi, caption = None, "Mencari kamera…"
+        if snapshot:
+            try:
+                roi, _ = crop_rectangle(snapshot.frame, *dimensions)
+                caption = f"ROI {dimensions[0]} × {dimensions[1]}"
+            except MeasurementError as exc:
+                caption = str(exc)
+        self.preview(roi, (33, 147, 331, 243), caption, live=roi is not None)
+        self.last_preview = key
+
+    def start_acquisition(self):
+        if self.pending:
+            return
+        try:
+            settings = self.acquisition_form.settings()
+            sensor = self.engine.citroscan
+            if settings.use_sensor:
+                if sensor is None:
+                    raise MeasurementError("Layanan sensor AS7265x tidak dikonfigurasi")
+                sensor.check_service()
+        except ValueError as exc:
+            self.message = str(exc)
+            self.render()
+            return
+        self.acquisition_stop = threading.Event()
+        stop = self.acquisition_stop
+        runner = AcquisitionRunner(self.engine.store.root / "acquisition", self.camera, sensor, shutdown=self.stop)
+        self.acquisition_form.busy(True)
+
+        def completed(result):
+            folder, summary = result
+            self.message = f"{summary['completed']}/{settings.count} tersimpan · {folder.name}"
+            if summary["error"]:
+                self.message = f"{summary['completed']} tersimpan · {summary['error']}"
+            self.finish_acquisition()
+
+        self.submit(lambda: runner.run(settings, stop, lambda count, message: self.acquisition_progress.put(
+            (count, message))), completed, "Menyiapkan batch…")
+
+    def stop_acquisition(self):
+        if self.acquisition_stop:
+            self.acquisition_stop.set()
+            self.message = "Menghentikan akuisisi…"
+            self.render()
+
+    def finish_acquisition(self):
+        self.acquisition_stop = None
+        if self.acquisition_form:
+            self.acquisition_form.busy(False)
 
     def capture_warna(self):
         if self.pending:
@@ -451,7 +552,13 @@ class HMI:
                 self.show("menu")
             return
         if 10 <= x <= 140 and 15 <= y <= 70:
+            if self.page == "acquisition" and self.acquisition_stop is not None:
+                self.stop_acquisition()
+                return
             self.show("cover" if self.page == "menu" else "menu")
+            return
+        if self.page == "menu" and 674 <= x <= 786 and 288 <= y <= 363:
+            self.show("acquisition")
             return
         if self.page == "warna" and 390 <= x <= 768 and 235 <= y <= 275:
             self.show_diagnostics()

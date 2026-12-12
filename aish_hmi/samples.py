@@ -247,7 +247,7 @@ class JsonSensorAdapter:
         self.schema = schema
         self.units = units
 
-    def acquire(self, session, model_version, stop):
+    def acquire(self, session, model_version, stop, *, acquisition_settings=None, timeout=None):
         request_id = uuid.uuid4().hex
         started = utcnow()
         request = {
@@ -256,9 +256,11 @@ class JsonSensorAdapter:
             "capture_timestamp": session.captured_at, "requested_at": started.isoformat(),
             "schema": self.schema, "units": self.units, "calibration_version": model_version,
         }
+        if acquisition_settings is not None:
+            request["acquisition_settings"] = acquisition_settings
         atomic_write(self.directory / "requests" / f"{request_id}.json", json_bytes(request))
         response = self.directory / "responses" / f"{request_id}.json"
-        deadline = time.monotonic() + self.limits["timeout_seconds"]
+        deadline = time.monotonic() + (self.limits["timeout_seconds"] if timeout is None else timeout)
         while time.monotonic() < deadline and not stop.is_set():
             try:
                 data = json.loads(response.read_text(encoding="utf-8"))
@@ -303,6 +305,11 @@ class JsonSensorAdapter:
                    "features": dict(zip(CHANNELS, map(float, features))), "quality": quality,
                    "source_version": source, "valid": True}
         if production:
-            reading["plsr"] = data.get("plsr")
+            if "acquisition_settings" in request:
+                if data.get("acquisition_settings") != request["acquisition_settings"]:
+                    raise MeasurementError("Pengaturan akuisisi sensor tidak cocok")
+                reading["acquisition_settings"] = data["acquisition_settings"]
+            else:
+                reading["plsr"] = data.get("plsr")
         return reading
 

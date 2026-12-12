@@ -172,6 +172,30 @@ class IntegrationTest(unittest.TestCase):
         self.assertIsNone(invalid.ethanol["ethanol_percentage"])
         self.assertIsNone(invalid.fusion)
 
+    def test_acquisition_page_saves_camera_batch_without_a_qc_record(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(str(exc))
+        root.withdraw()
+        camera = SimpleNamespace(start=lambda: None, snapshot=snapshot, close=lambda: None)
+        ui = HMI(root, self.config, self.models, camera, self.engine, self.stop)
+        self.addCleanup(ui.close)
+        for x, y in ((400, 296), (730, 326)):
+            ui.handle_click(SimpleNamespace(x=x, y=y))
+        self.assertEqual(ui.page, "acquisition")
+        ui.acquisition_form.fields["count"].set("1")
+        ui.acquisition_form.fields["width"].set("140")
+        ui.acquisition_form.fields["height"].set("120")
+        ui.acquisition_form.start.invoke()
+        self.assertIsNotNone(ui.acquisition_stop)
+        wait_for(lambda: ui.acquisition_stop is None, root.update)
+        records = list((self.path / "acquisition").glob("*/roi/0001.png"))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(cv2.imread(str(records[0])).shape[:2], (120, 140))
+        self.assertIsNone(ui.sample)
+        self.assertEqual(list((self.path / "data" / "samples").glob("*.json")), [])
+
     def test_missing_models_and_invalid_image_keep_capture(self):
         self.models.artifacts.clear()
         good = self.engine.capture(snapshot())
